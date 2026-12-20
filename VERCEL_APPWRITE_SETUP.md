@@ -40,13 +40,14 @@ This guide walks you through connecting your Appwrite backend and deploying the 
    - Open **Auth → Settings → OAuth2 Providers → Google**.
    - Paste your Google OAuth Client ID and Client Secret, and add the Appwrite callback URL to Google Cloud Console.
 
-## 4. Deploy to Vercel
+## 4. Deploy to Vercel (Services Mode)
 1. Push this repository to GitHub (or GitLab / Bitbucket).
 2. In [vercel.com](https://vercel.com), click **Add New → Project** and import your repository.
-3. Keep the detected framework or confirm:
-   - **Build Command**: `vite build`
-   - **Output Directory**: `dist`
-   - `vercel.json` already routes `/api/*` requests to `api/index.ts` and all other paths to `index.html`.
+3. `vercel.json` is configured for Vercel Services mode with two public services:
+   - **`app`** (`framework: "vite"`, `buildCommand: "vite build"`, `outputDirectory: "dist"`) routed at `/(.*)`
+   - **`api`** (`framework: "express"`, `entrypoint: "api/index.ts"`, `maxDuration: 30`) routed at `/api/(.*)`
+   - `.vercelignore` excludes the unused `rust-backend/` crate from Vercel uploads.
+   - To test both services together locally, run `npx vercel dev`.
 4. Add the environment variables from `.env.example` inside **Vercel → Project Settings → Environment Variables** (Production & Preview):
    - `VITE_APPWRITE_ENDPOINT`
    - `VITE_APPWRITE_PROJECT_ID`
@@ -58,7 +59,7 @@ This guide walks you through connecting your Appwrite backend and deploying the 
    - `GEMINI_API_KEY` *(server-only)*
    - `SUPER_ADMIN_EMAIL` *(optional)*
 5. Click **Deploy**.
-6. Once deployed, copy your production `.vercel.app` URL and make sure it is registered under **Appwrite → Add Platform → Web App** (required for CORS and OAuth redirects).
+6. Once deployed, copy your production `.vercel.app` URL and make sure it is registered under **Appwrite → Add Platform → Web App** (required for CORS, OAuth redirects, and 50 MB direct uploads).
 
 ## Security Notes
 - `APPWRITE_SERVER_API_KEY` and `GEMINI_API_KEY` are only used on the server (`api/index.ts` / `src/server/*`) and never bundled into the browser.

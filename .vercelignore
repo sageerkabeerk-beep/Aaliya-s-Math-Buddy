@@ -1,0 +1,6 @@
+# Exclude unused standalone Rust/PostgreSQL crate and local-only files from Vercel uploads
+rust-backend/
+.env
+.env.*
+!.env.example
+*.log
