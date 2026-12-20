@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, FileUp, Search } from 'lucide-react';
+import { BookOpen, ExternalLink, FileUp, Search } from 'lucide-react';
 import { authFetch, isAppwriteClientConfigured, uploadTextbookFileDirect } from '../lib/appwrite.ts';
+import {
+  TEXTBOOK_AUTHOR,
+  TEXTBOOK_PDF_URL,
+  TEXTBOOK_PUBLISHER,
+  TEXTBOOK_TITLE,
+  TEXTBOOK_UPLOADED_THROUGH_CHAPTER,
+} from '../db/curriculum.ts';
 import {
   GENERATED_IMAGES,
   type AppUser,
@@ -147,23 +154,34 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <div className="lg:col-span-8 flex flex-col justify-center">
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Mathematics Made Easy – Class 5 · Renu Punhani · Creative Kids Edu Solutions Pvt. Ltd.
+            {TEXTBOOK_TITLE} · {TEXTBOOK_AUTHOR} · {TEXTBOOK_PUBLISHER}
           </p>
           <h1 className="font-display text-3xl font-semibold text-slate-900 dark:text-slate-50 mt-1">
             Digital Textbook Knowledge Base
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-300 mt-2 max-w-2xl leading-relaxed">
-            All 14 chapters follow the textbook&apos;s exact sequence and printed page numbers. Study-aid walkthroughs are clearly labelled until your original textbook PDF pages are uploaded and analyzed below.
+            All {chapters.length || 17} chapters match the textbook&apos;s exact Contents index and printed page numbers (pp. 5–200). Chapters 1–9 (pp. 5–106) include full details, rules, and worked examples from the attached PDF; Chapters 10–17 (pp. 107–200) are index-aligned study aids pending upload.
           </p>
-          <div className="relative mt-4 max-w-md">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search chapter name, number, or topic..."
-              className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29]"
-            />
+          <div className="flex flex-wrap items-center gap-3 mt-4">
+            <div className="relative flex-1 min-w-[220px] max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search chapter name, number, or topic..."
+                className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29]"
+              />
+            </div>
+            <a
+              href={TEXTBOOK_PDF_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg border border-teal-700/40 text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 hover:bg-teal-100 dark:hover:bg-teal-900/40 whitespace-nowrap"
+            >
+              <ExternalLink className="w-4 h-4" />
+              Open Textbook PDF (Ch. 1–9)
+            </a>
           </div>
         </div>
         <div className="lg:col-span-4">
@@ -201,6 +219,9 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
                     Pages {ch.startPage}–{ch.endPage}
+                    {ch.chapterNumber <= TEXTBOOK_UPLOADED_THROUGH_CHAPTER
+                      ? ' · From PDF'
+                      : ' · PDF pending'}
                     {p ? ` · ${p.completionPct}% complete` : ''}
                   </div>
                 </div>
@@ -217,6 +238,9 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
                 <div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
                     Chapter {selected.chapterNumber} · Pages {selected.startPage}–{selected.endPage}
+                    {selected.chapterNumber <= TEXTBOOK_UPLOADED_THROUGH_CHAPTER
+                      ? ' · Sourced from attached PDF'
+                      : ' · Index-aligned study aid (PDF pending)'}
                   </div>
                   <h2 className="font-display text-2xl font-semibold mt-1">{selected.title}</h2>
                 </div>
@@ -245,6 +269,23 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
                   ))}
                 </ul>
               </div>
+
+              {selected.keyDefinitions.length > 0 && (
+                <div>
+                  <h3 className="text-sm font-semibold mb-2">Key Definitions &amp; Concepts</h3>
+                  <div className="space-y-2.5">
+                    {selected.keyDefinitions.map((def) => (
+                      <div key={def.term} className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/80">
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">{def.term}</div>
+                        <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">{def.definitionEn}</p>
+                        {def.definitionMl && (
+                          <p className="text-[11px] font-malayalam text-teal-800 dark:text-teal-300 mt-1">{def.definitionMl}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {selected.formulas.length > 0 && (
                 <div>

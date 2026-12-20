@@ -10,7 +10,10 @@ import type {
 import {
   DEFAULT_DAILY_SCHEDULE,
   SUPPLEMENTARY_QUESTIONS_SEED,
+  TEXTBOOK_AUTHOR,
   TEXTBOOK_CHAPTERS_SEED,
+  TEXTBOOK_PUBLISHER,
+  TEXTBOOK_TITLE,
 } from '../db/curriculum.ts';
 import { provisionAppwriteSchema } from './appwrite-schema.ts';
 
@@ -107,9 +110,9 @@ export function mapChapterDoc(doc: Record<string, unknown>) {
     title: String(doc['title'] ?? ''),
     startPage: Number(doc['startPage'] ?? 1),
     endPage: Number(doc['endPage'] ?? 1),
-    textbookTitle: String(doc['textbookTitle'] ?? 'Mathematics Made Easy – Class 5'),
-    author: String(doc['author'] ?? 'Renu Punhani'),
-    publisher: String(doc['publisher'] ?? 'Creative Kids Edu Solutions Pvt. Ltd.'),
+    textbookTitle: String(doc['textbookTitle'] ?? TEXTBOOK_TITLE),
+    author: String(doc['author'] ?? TEXTBOOK_AUTHOR),
+    publisher: String(doc['publisher'] ?? TEXTBOOK_PUBLISHER),
     summary: String(doc['summary'] ?? ''),
     malayalamSummary: String(doc['malayalamSummary'] ?? ''),
     visualMode: String(doc['visualMode'] ?? 'numbers'),
@@ -127,9 +130,9 @@ export function staticChaptersFallback() {
     title: ch.title,
     startPage: ch.startPage,
     endPage: ch.endPage,
-    textbookTitle: 'Mathematics Made Easy – Class 5',
-    author: 'Renu Punhani',
-    publisher: 'Creative Kids Edu Solutions Pvt. Ltd.',
+    textbookTitle: TEXTBOOK_TITLE,
+    author: TEXTBOOK_AUTHOR,
+    publisher: TEXTBOOK_PUBLISHER,
     summary: ch.summary,
     malayalamSummary: ch.malayalamSummary,
     visualMode: ch.visualMode,
@@ -138,6 +141,52 @@ export function staticChaptersFallback() {
     formulas: ch.formulas,
     workedExamples: ch.workedExamples,
   }));
+}
+
+export async function resolveChapterById(chapterId: string) {
+  const trimmed = chapterId.trim();
+  const chNumMatch = trimmed.match(/^ch-(\d+)$/i);
+  const parsedNum = chNumMatch ? Number(chNumMatch[1]) : null;
+  const fallbackList = staticChaptersFallback();
+  const fallback =
+    fallbackList.find((c) => c.id === trimmed) ??
+    (parsedNum !== null ? fallbackList.find((c) => c.chapterNumber === parsedNum) : undefined);
+
+  if (!isAppwriteConfigured() || getLastAppwriteConfigIssue()) {
+    return fallback ?? null;
+  }
+
+  try {
+    await ensureAppwriteSeedData();
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    try {
+      const doc = (await tablesDB.getRow(
+        databaseId,
+        COLLECTIONS.textbookChapters,
+        trimmed,
+      )) as unknown as Record<string, unknown>;
+      return mapChapterDoc(doc);
+    } catch (getErr) {
+      const code = (getErr as { code?: number })?.code;
+      if (code !== 404) throw getErr;
+      if (parsedNum !== null) {
+        const byNum = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
+          Query.equal('chapterNumber', parsedNum),
+          Query.limit(1),
+        ]);
+        if (byNum.rows[0]) {
+          return mapChapterDoc(byNum.rows[0] as unknown as Record<string, unknown>);
+        }
+      }
+      return fallback ?? null;
+    }
+  } catch (err) {
+    const issue = recordAppwriteConfigIssue(err);
+    if (!issue) {
+      console.warn('[Appwrite] resolveChapterById fallback:', err instanceof Error ? err.message : err);
+    }
+    return fallback ?? null;
+  }
 }
 
 export const DEFAULT_AI_CONFIG: AiConfig = {
@@ -238,51 +287,141 @@ export async function ensureAppwriteSeedData(): Promise<void> {
       const chRes = await tablesDB.listRows(
         databaseId,
         COLLECTIONS.textbookChapters,
-        [Query.limit(1)],
+        [Query.limit(100)],
       );
-      if (chRes.total === 0) {
+      const existingById = new Map<string, Record<string, unknown>>();
+      const existingByNumber = new Map<number, Record<string, unknown>>();
+      for (const row of chRes.rows) {
+        const rec = row as Record<string, unknown>;
+        existingById.set(String(rec['$id']), rec);
+        const num = Number(rec['chapterNumber']);
+        if (Number.isFinite(num) && num > 0) {
+          existingByNumber.set(num, rec);
+        }
+      }
+
+      const needsChapterSync =
+        chRes.total !== TEXTBOOK_CHAPTERS_SEED.length ||
+        TEXTBOOK_CHAPTERS_SEED.some((ch) => {
+          const existing =
+            existingById.get(`ch-${ch.chapterNumber}`) ??
+            existingByNumber.get(ch.chapterNumber);
+          if (!existing) return true;
+          return (
+            String(existing['title'] ?? '') !== ch.title ||
+            Number(existing['startPage'] ?? 0) !== ch.startPage ||
+            Number(existing['endPage'] ?? 0) !== ch.endPage ||
+            String(existing['textbookTitle'] ?? '') !== TEXTBOOK_TITLE
+          );
+        });
+
+      if (needsChapterSync) {
         const chapterIdByNumber = new Map<number, string>();
         for (const ch of TEXTBOOK_CHAPTERS_SEED) {
-          const created = await tablesDB.createRow(
-            databaseId,
-            COLLECTIONS.textbookChapters,
-            `ch-${ch.chapterNumber}`,
-            {
-              chapterNumber: ch.chapterNumber,
-              title: ch.title,
-              startPage: ch.startPage,
-              endPage: ch.endPage,
-              textbookTitle: 'Mathematics Made Easy – Class 5',
-              author: 'Renu Punhani',
-              publisher: 'Creative Kids Edu Solutions Pvt. Ltd.',
-              summary: ch.summary,
-              malayalamSummary: ch.malayalamSummary,
-              visualMode: ch.visualMode,
-              learningObjectives: JSON.stringify(ch.learningObjectives),
-              keyDefinitions: JSON.stringify(ch.keyDefinitions),
-              formulas: JSON.stringify(ch.formulas),
-              workedExamples: JSON.stringify(ch.workedExamples),
-            },
-          );
-          chapterIdByNumber.set(ch.chapterNumber, created.$id);
+          const rowId = `ch-${ch.chapterNumber}`;
+          const existing = existingById.get(rowId) ?? existingByNumber.get(ch.chapterNumber);
+          const payload = {
+            chapterNumber: ch.chapterNumber,
+            title: ch.title,
+            startPage: ch.startPage,
+            endPage: ch.endPage,
+            textbookTitle: TEXTBOOK_TITLE,
+            author: TEXTBOOK_AUTHOR,
+            publisher: TEXTBOOK_PUBLISHER,
+            summary: ch.summary,
+            malayalamSummary: ch.malayalamSummary,
+            visualMode: ch.visualMode,
+            learningObjectives: JSON.stringify(ch.learningObjectives),
+            keyDefinitions: JSON.stringify(ch.keyDefinitions),
+            formulas: JSON.stringify(ch.formulas),
+            workedExamples: JSON.stringify(ch.workedExamples),
+          };
+          if (existing) {
+            const targetId = String(existing['$id']);
+            const updated = await tablesDB.updateRow(
+              databaseId,
+              COLLECTIONS.textbookChapters,
+              targetId,
+              payload,
+            );
+            chapterIdByNumber.set(ch.chapterNumber, updated.$id);
+          } else {
+            try {
+              const created = await tablesDB.createRow(
+                databaseId,
+                COLLECTIONS.textbookChapters,
+                rowId,
+                payload,
+              );
+              chapterIdByNumber.set(ch.chapterNumber, created.$id);
+            } catch (createErr) {
+              if ((createErr as { code?: number })?.code === 409) {
+                const refetched = await tablesDB.listRows(
+                  databaseId,
+                  COLLECTIONS.textbookChapters,
+                  [Query.equal('chapterNumber', ch.chapterNumber), Query.limit(1)],
+                );
+                if (refetched.rows[0]) {
+                  const targetId = String((refetched.rows[0] as unknown as Record<string, unknown>)['$id']);
+                  const updated = await tablesDB.updateRow(
+                    databaseId,
+                    COLLECTIONS.textbookChapters,
+                    targetId,
+                    payload,
+                  );
+                  chapterIdByNumber.set(ch.chapterNumber, updated.$id);
+                } else {
+                  chapterIdByNumber.set(ch.chapterNumber, rowId);
+                }
+              } else {
+                throw createErr;
+              }
+            }
+          }
         }
 
-        for (const q of SUPPLEMENTARY_QUESTIONS_SEED) {
-          const chId = chapterIdByNumber.get(q.chapterNumber) ?? `ch-${q.chapterNumber}`;
-          await tablesDB.createRow(databaseId, COLLECTIONS.quizQuestions, ID.unique(), {
-            chapterId: chId,
-            difficulty: q.difficulty,
-            questionType: q.questionType,
-            prompt: q.prompt,
-            options: JSON.stringify(q.options),
-            correctAnswer: q.correctAnswer,
-            hint: q.hint,
-            explanationEn: q.explanationEn,
-            explanationMl: q.explanationMl,
-            pageRef: q.pageRef,
-            sourceType: 'ai_supplementary',
-            createdByUserId: '',
-          });
+        // Refresh built-in seeded questions to align with the 17-chapter index
+        // while preserving any custom teacher/admin-created questions.
+        const qRes = await tablesDB.listRows(databaseId, COLLECTIONS.quizQuestions, [
+          Query.limit(500),
+        ]);
+        const hasAlignedSeed = qRes.rows.some((r) => {
+          const rec = r as Record<string, unknown>;
+          return String(rec['pageRef'] ?? '').startsWith('Textbook Ch.');
+        });
+
+        if (qRes.total === 0 || !hasAlignedSeed) {
+          for (const r of qRes.rows) {
+            const rec = r as Record<string, unknown>;
+            const isBuiltInSeed =
+              String(rec['createdByUserId'] ?? '') === '' &&
+              String(rec['sourceType'] ?? '') === 'ai_supplementary';
+            if (isBuiltInSeed) {
+              await tablesDB.deleteRow(
+                databaseId,
+                COLLECTIONS.quizQuestions,
+                String(rec['$id']),
+              );
+            }
+          }
+
+          for (const q of SUPPLEMENTARY_QUESTIONS_SEED) {
+            const chId = chapterIdByNumber.get(q.chapterNumber) ?? `ch-${q.chapterNumber}`;
+            await tablesDB.createRow(databaseId, COLLECTIONS.quizQuestions, ID.unique(), {
+              chapterId: chId,
+              difficulty: q.difficulty,
+              questionType: q.questionType,
+              prompt: q.prompt,
+              options: JSON.stringify(q.options),
+              correctAnswer: q.correctAnswer,
+              hint: q.hint,
+              explanationEn: q.explanationEn,
+              explanationMl: q.explanationMl,
+              pageRef: q.pageRef,
+              sourceType: q.sourceType ?? 'ai_supplementary',
+              createdByUserId: '',
+            });
+          }
         }
       }
 

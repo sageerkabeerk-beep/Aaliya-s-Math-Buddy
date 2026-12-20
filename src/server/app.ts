@@ -18,6 +18,7 @@ import {
   mapChapterDoc,
   recordAppwriteConfigIssue,
   recordAuditLog,
+  resolveChapterById,
   safeJsonParse,
   staticChaptersFallback,
 } from './appwrite.ts';
@@ -407,16 +408,17 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
   try {
     const { tablesDB, databaseId } = getAdminAppwrite();
     const { chapterId, stepIndex, durationMinutes } = parsed.data;
-    const chDoc = (await tablesDB.getRow(
-      databaseId,
-      COLLECTIONS.textbookChapters,
-      chapterId,
-    )) as unknown as Record<string, unknown>;
-    const chTitle = String(chDoc['title'] ?? 'Chapter');
+    const chapter = await resolveChapterById(chapterId);
+    if (!chapter) {
+      res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
+      return;
+    }
+    const resolvedChapterId = chapter.id;
+    const chTitle = chapter.title || 'Chapter';
 
     const existing = await tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [
       Query.equal('studentId', studentId),
-      Query.equal('chapterId', chapterId),
+      Query.equal('chapterId', resolvedChapterId),
       Query.limit(1),
     ]);
 
@@ -446,7 +448,7 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
         ID.unique(),
         {
           studentId,
-          chapterId,
+          chapterId: resolvedChapterId,
           currentStep: stepIndex,
           completionPct,
           status: completionPct >= 100 ? 'completed' : 'in_progress',
@@ -474,7 +476,7 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
     if (settings.monitoringGlobalEnabled) {
       await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
         studentId,
-        chapterId,
+        chapterId: resolvedChapterId,
         activityType: 'lesson_step',
         summary: `Completed Step ${stepIndex}/10 in ${chTitle}`,
         durationMinutes,
@@ -492,7 +494,7 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
     if (stepIndex === 10) {
       await unlockAchievement(
         studentId,
-        `chapter_done_${chapterId}`,
+        `chapter_done_${resolvedChapterId}`,
         `Mastered ${chTitle}`,
         'Completed all 10 steps of a textbook chapter.',
       );
@@ -565,26 +567,30 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
   try {
     const { tablesDB, databaseId } = getAdminAppwrite();
     const { chapterId, message, requestMalayalam = false, lessonStep = 1 } = parsed.data;
-    const [chDoc, aiConfig, pDoc, historyRes] = await Promise.all([
-      tablesDB.getRow(databaseId, COLLECTIONS.textbookChapters, chapterId),
+    const chapter = await resolveChapterById(chapterId);
+    if (!chapter) {
+      res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
+      return;
+    }
+    const resolvedChapterId = chapter.id;
+    const [aiConfig, pDoc, historyRes] = await Promise.all([
       getActiveAiConfig(),
       tablesDB.getRow(databaseId, COLLECTIONS.studentProfiles, studentId),
       tablesDB.listRows(databaseId, COLLECTIONS.chatMessages, [
         Query.equal('studentId', studentId),
-        Query.equal('chapterId', chapterId),
+        Query.equal('chapterId', resolvedChapterId),
         Query.orderDesc('$createdAt'),
         Query.limit(8),
       ]),
     ]);
 
-    const chapter = mapChapterDoc(chDoc as unknown as Record<string, unknown>);
     const studentName = String((pDoc as unknown as Record<string, unknown>)['fullName'] ?? 'Aaliya');
     const teacherName = aiConfig.teacherName;
 
     const systemInstruction = `You are ${teacherName}, an experienced, patient Grade 5 mathematics teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
 Personality: ${aiConfig.personality}
 ${aiConfig.systemPromptAddon}
-Textbook Reference: Mathematics Made Easy – Class 5 by Renu Punhani (Creative Kids Edu Solutions Pvt. Ltd.).
+Textbook Reference: Revised Mathematics Made Easy – Class 5 by Renu Punhani (Creative Kids Edu Solutions Pvt. Ltd.).
 Current Chapter: Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}).
 Summary: ${chapter.summary}
 Current Lesson Step: ${lessonStep}/10.
@@ -645,7 +651,7 @@ Rules:
     const now = new Date().toISOString();
     await tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
       studentId,
-      chapterId,
+      chapterId: resolvedChapterId,
       role: 'user',
       messageEn: message,
       messageMl: '',
@@ -655,7 +661,7 @@ Rules:
     });
     await tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
       studentId,
-      chapterId,
+      chapterId: resolvedChapterId,
       role: 'assistant',
       messageEn: replyData.followUpQuestion
         ? `${replyData.replyEn}\n\n${replyData.followUpQuestion}`
@@ -667,7 +673,7 @@ Rules:
     });
     await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
       studentId,
-      chapterId,
+      chapterId: resolvedChapterId,
       activityType: 'chat_turn',
       summary: `Asked ${teacherName} about ${chapter.title}`,
       durationMinutes: 1,
@@ -839,8 +845,12 @@ app.post('/api/questions/generate', requireAuth, async (req: AuthRequest, res: R
   try {
     const { tablesDB, databaseId } = getAdminAppwrite();
     const { chapterId, difficulty, count } = parsed.data;
-    const chDoc = await tablesDB.getRow(databaseId, COLLECTIONS.textbookChapters, chapterId);
-    const chapter = mapChapterDoc(chDoc as unknown as Record<string, unknown>);
+    const chapter = await resolveChapterById(chapterId);
+    if (!chapter) {
+      res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
+      return;
+    }
+    const resolvedChapterId = chapter.id;
     const diffLabel = difficulty === 1 ? 'Easy' : difficulty === 2 ? 'Intermediate' : 'Advanced Challenge';
 
     const ai = getGeminiClient();
@@ -886,7 +896,7 @@ app.post('/api/questions/generate', requireAuth, async (req: AuthRequest, res: R
     for (const q of (parsedJson.questions ?? []).slice(0, count)) {
       if (!q['prompt'] || !Array.isArray(q['options']) || !q['correctAnswer']) continue;
       const doc = await tablesDB.createRow(databaseId, COLLECTIONS.quizQuestions, ID.unique(), {
-        chapterId,
+        chapterId: resolvedChapterId,
         difficulty,
         questionType: 'mcq',
         prompt: String(q['prompt']),

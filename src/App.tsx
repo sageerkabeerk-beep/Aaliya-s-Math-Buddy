@@ -417,7 +417,7 @@ export default function App() {
             <section className="space-y-4">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <h2 className="font-display text-xl font-semibold">
-                  14 Chapters · Mathematics Made Easy – Class 5
+                  {chapters.length || 17} Chapters · Revised Mathematics Made Easy – Class 5
                 </h2>
                 <button
                   type="button"

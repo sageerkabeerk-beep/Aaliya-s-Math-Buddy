@@ -158,7 +158,7 @@ export function PracticeView({ chapters, initialChapterId, onQuizCompleted }: Pr
           aria-label="Chapter filter"
           className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29]"
         >
-          <option value="">All 14 Chapters</option>
+          <option value="">All {chapters.length || 17} Chapters</option>
           {chapters.map((c) => (
             <option key={c.id} value={c.id}>
               Ch. {c.chapterNumber}: {c.title}

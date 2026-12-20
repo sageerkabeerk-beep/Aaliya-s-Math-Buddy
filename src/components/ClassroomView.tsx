@@ -545,7 +545,7 @@ export function ClassroomView({
       <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
         <div className="min-w-0">
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Mathematics Made Easy – Class 5 · Pages {activeChapter.startPage}–{activeChapter.endPage}
+            {activeChapter.textbookTitle} · Pages {activeChapter.startPage}–{activeChapter.endPage}
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-slate-50 mt-0.5">
             Chapter {activeChapter.chapterNumber}: {activeChapter.title}
