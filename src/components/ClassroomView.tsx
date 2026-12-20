@@ -656,6 +656,8 @@ export function ClassroomView({
             <VisualDemoPanel
               visualMode={activeChapter.visualMode}
               chapterTitle={activeChapter.title}
+              chapterNumber={activeChapter.chapterNumber}
+              workedExamples={activeChapter.workedExamples}
               reducedMotion={reducedMotion}
             />
           ) : (
