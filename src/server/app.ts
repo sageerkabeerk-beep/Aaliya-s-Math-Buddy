@@ -607,7 +607,7 @@ async function prepareTutorContext(params: {
   const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 maths teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
 Textbook: Revised Mathematics Made Easy – Class 5. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
 Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
-Teach simply step-by-step using Indian examples (₹). Keep replies crisp (2–4 short sentences + 2–3 short blackboard steps).
+Teach simply step-by-step using Indian examples (₹). Keep replies warm and crisp (2–3 short sentences + 2–3 short blackboard steps) so voice plays fast.
 Malayalam: ${aiConfig.malayalamAssistEnabled ? (params.requestMalayalam ? 'Include a helpful Malayalam line in replyMl.' : 'Leave replyMl empty unless student seems confused.') : 'Leave replyMl empty.'}`;
 
   const transcript = [...historyRes.rows]
@@ -1031,7 +1031,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
         continue;
       }
       try {
-        const interaction = await audioAi.interactions.create({
+        const ttsPromise = audioAi.interactions.create({
           model: modelName,
           input: [
             {
@@ -1056,6 +1056,10 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
           },
           store: false,
         });
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`TTS timeout for ${modelName}`)), 7000),
+        );
+        const interaction = await Promise.race([ttsPromise, timeoutPromise]);
 
         const audio = interaction.output_audio;
         if (!audio?.data) {

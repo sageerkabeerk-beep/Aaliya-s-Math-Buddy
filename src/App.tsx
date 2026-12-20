@@ -77,7 +77,7 @@ export default function App() {
               configKey: 'default',
               teacherName: metaData.teacherName,
               avatarStyle: metaData.avatarStyle ?? 'classic_teal',
-              voiceName: 'lite:Kore',
+              voiceName: 'studio:Kore',
               personality: '',
               englishRatioPct: 92,
               malayalamAssistEnabled: true,

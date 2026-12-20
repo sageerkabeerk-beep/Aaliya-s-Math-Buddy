@@ -16,14 +16,31 @@ export interface VoiceModelOption {
   rateHint: number;
 }
 
-export const DEFAULT_VOICE_MODEL_ID = 'lite:Kore';
+export const DEFAULT_VOICE_MODEL_ID = 'studio:Kore';
 
 export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
   {
+    id: 'studio:Kore',
+    label: 'Meera · Indian Woman Teacher (Recommended)',
+    shortLabel: 'Meera (Indian)',
+    description: 'Expressive, lifelike Indian English female school teacher with warm Kerala cadence.',
+    engine: 'gemini-studio',
+    geminiModel: 'gemini-3.8-flash-tts',
+    geminiVoice: 'Kore',
+    accent: 'Indian English (en-IN)',
+    gender: 'female',
+    enStyle:
+      'Warm, gentle, genuinely human-like Indian English female primary-school teacher from Kerala, South India. Natural soft Indian English accent and melodic classroom cadence, clear pronunciation of numbers and rupees, caring smile in the voice, calm and encouraging Grade 5 pacing.',
+    mlStyle:
+      'Warm, caring Kerala Malayalam female school teacher speaking naturally with gentle tone and clear, slightly slow pronunciation suitable for a 10-year-old student.',
+    pitchHint: 1.03,
+    rateHint: 0.93,
+  },
+  {
     id: 'lite:Kore',
-    label: 'Meera · Indian English Female (Warm)',
-    shortLabel: 'Meera (Warm)',
-    description: 'Natural, human-like Indian English female teacher with gentle pacing.',
+    label: 'Meera Lite · Indian English Female (Fast)',
+    shortLabel: 'Meera Lite',
+    description: 'Fast Indian English female teacher voice with gentle pacing.',
     engine: 'gemini-lite',
     geminiModel: 'gemini-3.8-flash-lite-tts',
     geminiVoice: 'Kore',
@@ -33,25 +50,8 @@ export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
       'Warm, calm, genuinely human-like Indian English female Grade 5 mathematics teacher from Kerala. Clear Indian English accent, soft smile in the voice, gentle natural pauses between math steps, encouraging and patient.',
     mlStyle:
       'Warm, natural Kerala Malayalam female school teacher speaking gently, clearly, and slightly slowly so a Grade 5 student can easily understand every word.',
-    pitchHint: 1.04,
+    pitchHint: 1.03,
     rateHint: 0.93,
-  },
-  {
-    id: 'studio:Kore',
-    label: 'Meera HD · Studio Expressive Female',
-    shortLabel: 'Meera HD',
-    description: 'Flagship expressive studio voice for extra-lifelike warmth and intonation.',
-    engine: 'gemini-studio',
-    geminiModel: 'gemini-3.8-flash-tts',
-    geminiVoice: 'Kore',
-    accent: 'Indian English (en-IN)',
-    gender: 'female',
-    enStyle:
-      'Expressive, lifelike, caring Indian English female primary-school teacher from South India. Natural conversational breath, clear pronunciation of numbers and terms, reassuring and joyful classroom tone.',
-    mlStyle:
-      'Expressive, caring Kerala Malayalam female teacher speaking naturally with warm tone and clear, slow pronunciation suitable for a 10-year-old student.',
-    pitchHint: 1.04,
-    rateHint: 0.92,
   },
   {
     id: 'lite:Zephyr',

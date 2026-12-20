@@ -39,7 +39,7 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
     configKey: 'default',
     teacherName: 'Meera Teacher',
     avatarStyle: 'classic_teal',
-    voiceName: 'lite:Kore',
+    voiceName: 'studio:Kore',
     personality: 'Warm, patient, encouraging primary-school mathematics teacher who teaches step by step.',
     englishRatioPct: 92,
     malayalamAssistEnabled: true,

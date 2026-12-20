@@ -215,7 +215,7 @@ export const DEFAULT_AI_CONFIG: AiConfig = {
   configKey: 'default',
   teacherName: 'Meera Teacher',
   avatarStyle: 'classic_teal',
-  voiceName: 'lite:Kore',
+  voiceName: 'studio:Kore',
   personality:
     'Warm, patient, encouraging primary-school mathematics teacher who teaches step by step and never just hands out the final answer.',
   englishRatioPct: 92,
@@ -556,7 +556,7 @@ export async function getActiveAiConfig(): Promise<AiConfig> {
       malayalamAssistEnabled: Boolean(doc['malayalamAssistEnabled'] ?? true),
       systemPromptAddon: String(doc['systemPromptAddon'] ?? ''),
     };
-    aiConfigCache = { value, expiresAt: Date.now() + 60_000 };
+    aiConfigCache = { value, expiresAt: Date.now() + 300_000 };
     return value;
   } catch {
     return DEFAULT_AI_CONFIG;
@@ -593,7 +593,7 @@ export async function getGlobalSettings(): Promise<AppSettings> {
         DEFAULT_SETTINGS.enabledModulesJson,
       ),
     };
-    settingsCache = { value, expiresAt: Date.now() + 60_000 };
+    settingsCache = { value, expiresAt: Date.now() + 300_000 };
     return value;
   } catch {
     return DEFAULT_SETTINGS;
