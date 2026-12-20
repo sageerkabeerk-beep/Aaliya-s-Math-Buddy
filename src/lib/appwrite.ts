@@ -1,13 +1,24 @@
 import { Account, Client, ID, OAuthProvider, Permission, Role, Storage, type UploadProgress } from 'appwrite';
 
-const endpoint = (import.meta.env.VITE_APPWRITE_ENDPOINT as string | undefined)?.trim() ?? '';
-const projectId = (import.meta.env.VITE_APPWRITE_PROJECT_ID as string | undefined)?.trim() ?? '';
+const DEFAULT_ENDPOINT = 'https://fra.cloud.appwrite.io/v1';
+const DEFAULT_PROJECT_ID = '6b2823c300390f9d9c9b';
+
+const endpoint =
+  (import.meta.env.VITE_APPWRITE_ENDPOINT as string | undefined)?.trim() || DEFAULT_ENDPOINT;
+const projectId =
+  (import.meta.env.VITE_APPWRITE_PROJECT_ID as string | undefined)?.trim() || DEFAULT_PROJECT_ID;
 
 export const isAppwriteClientConfigured = Boolean(endpoint && projectId);
 
-const client = new Client();
-if (isAppwriteClientConfigured) {
-  client.setEndpoint(endpoint).setProject(projectId);
+const client = new Client().setEndpoint(endpoint).setProject(projectId);
+
+let pingPromise: Promise<unknown> | null = null;
+export function pingAppwrite(): Promise<unknown> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (!pingPromise) {
+    pingPromise = client.ping().catch(() => null);
+  }
+  return pingPromise;
 }
 
 export { client };

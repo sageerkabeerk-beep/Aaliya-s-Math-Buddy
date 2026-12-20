@@ -5,6 +5,7 @@ import {
   getCurrentAppwriteUser,
   isAppwriteClientConfigured,
   logOut,
+  pingAppwrite,
 } from './lib/appwrite.ts';
 import {
   GENERATED_IMAGES,
@@ -146,7 +147,8 @@ export default function App() {
         `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`,
       );
     }
-    syncSession();
+    void pingAppwrite();
+    void syncSession();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
