@@ -1,0 +1,570 @@
+import { useEffect, useState } from 'react';
+import { Download } from 'lucide-react';
+import { authFetch } from '../lib/appwrite.ts';
+import type {
+  AiConfig,
+  AppSettings,
+  AppUser,
+  LearningHistoryRow,
+  StudentProfile,
+  TextbookChapter,
+  UserRole,
+} from '../types.ts';
+
+interface AdminConsoleViewProps {
+  currentUser: AppUser;
+  chapters: TextbookChapter[];
+  onSettingsUpdated: () => void;
+}
+
+interface AuditLogRow {
+  id: string;
+  actorEmail: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  createdAt: string;
+}
+
+export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: AdminConsoleViewProps) {
+  const isSuperAdmin = currentUser.role === 'super_admin';
+  const [tab, setTab] = useState<'overview' | 'users' | 'ai' | 'settings' | 'homework' | 'audit'>('overview');
+  const [counts, setCounts] = useState({ users: 0, students: 0, quizzesCompleted: 0, uploads: 0, averageAccuracyPct: 0 });
+  const [students, setStudents] = useState<StudentProfile[]>([]);
+  const [recentActivity, setRecentActivity] = useState<LearningHistoryRow[]>([]);
+  const [usersList, setUsersList] = useState<AppUser[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
+  const [aiForm, setAiForm] = useState<AiConfig>({
+    configKey: 'default',
+    teacherName: 'Meera Teacher',
+    avatarStyle: 'classic_teal',
+    voiceName: 'en-IN',
+    personality: 'Warm, patient, encouraging primary-school mathematics teacher who teaches step by step.',
+    englishRatioPct: 92,
+    malayalamAssistEnabled: true,
+    systemPromptAddon: '',
+  });
+  const [settingsForm, setSettingsForm] = useState<AppSettings | null>(null);
+  const [hwForm, setHwForm] = useState({
+    studentId: '',
+    chapterId: chapters[0]?.id ?? '',
+    title: '',
+    instructions: '',
+    pageRef: '',
+    dueDate: new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10),
+  });
+  const [notice, setNotice] = useState('');
+
+  const loadAll = async () => {
+    try {
+      const [ovRes, uRes] = await Promise.all([
+        authFetch('/api/admin/overview'),
+        authFetch('/api/admin/users'),
+      ]);
+      if (ovRes.ok) {
+        const ov = await ovRes.json();
+        setCounts(ov.counts);
+        setStudents(ov.students ?? []);
+        setRecentActivity(ov.recentActivity ?? []);
+        if (ov.aiConfig) setAiForm(ov.aiConfig);
+        if (ov.settings) setSettingsForm(ov.settings);
+        if ((ov.students ?? [])[0] && !hwForm.studentId) {
+          setHwForm((p) => ({ ...p, studentId: ov.students[0].id }));
+        }
+      }
+      if (uRes.ok) {
+        const u = await uRes.json();
+        setUsersList(u.users ?? []);
+      }
+      if (isSuperAdmin) {
+        const logRes = await authFetch('/api/admin/audit-logs');
+        if (logRes.ok) {
+          const ld = await logRes.json();
+          setAuditLogs(ld.logs ?? []);
+        }
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to load admin data.');
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleRoleChange = async (userId: string, role: UserRole) => {
+    setNotice('');
+    const res = await authFetch(`/api/admin/users/${userId}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setNotice(data.error || 'Role update failed.');
+      return;
+    }
+    setNotice('Role updated and recorded in audit log.');
+    loadAll();
+  };
+
+  const handleToggleStudentMonitoring = async (student: StudentProfile) => {
+    const res = await authFetch(`/api/admin/students/${student.id}/assign`, {
+      method: 'PATCH',
+      body: JSON.stringify({ monitoringEnabled: !student.monitoringEnabled }),
+    });
+    if (res.ok) {
+      setStudents((prev) =>
+        prev.map((s) => (s.id === student.id ? { ...s, monitoringEnabled: !s.monitoringEnabled } : s)),
+      );
+      setNotice('Student monitoring setting saved.');
+    }
+  };
+
+  const handleSaveAi = async () => {
+    setNotice('');
+    const res = await authFetch('/api/admin/ai-config', {
+      method: 'PATCH',
+      body: JSON.stringify(aiForm),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setNotice(data.error || 'Unable to save AI teacher settings.');
+      return;
+    }
+    setNotice('AI teacher settings saved permanently in Appwrite.');
+    onSettingsUpdated();
+  };
+
+  const handleSaveSettings = async () => {
+    if (!settingsForm) return;
+    setNotice('');
+    const res = await authFetch('/api/admin/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(settingsForm),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setNotice(data.error || 'Unable to save global settings.');
+      return;
+    }
+    setNotice('Global application settings updated.');
+    onSettingsUpdated();
+  };
+
+  const handleAssignHomework = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNotice('');
+    const res = await authFetch('/api/homework', {
+      method: 'POST',
+      body: JSON.stringify(hwForm),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setNotice(data.error || 'Unable to assign homework.');
+      return;
+    }
+    setNotice('Homework assigned successfully.');
+    setHwForm((p) => ({ ...p, title: '', instructions: '', pageRef: '' }));
+  };
+
+  const handleExport = async () => {
+    const res = await authFetch('/api/admin/export');
+    if (!res.ok) {
+      setNotice('Export failed.');
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'aaliyas-math-buddy-export.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+        <div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Role-based Administration · Signed in as {currentUser.role.replace('_', ' ')}
+          </p>
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold mt-0.5">
+            {isSuperAdmin ? 'Super Admin Console' : 'Admin Management Dashboard'}
+          </h1>
+        </div>
+        {isSuperAdmin && (
+          <button
+            type="button"
+            onClick={handleExport}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Download className="w-4 h-4" />
+            Export Backup JSON
+          </button>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 w-fit">
+        {([
+          ['overview', 'Monitoring'],
+          ['users', 'Accounts & RBAC'],
+          ['homework', 'Assign Homework'],
+          ...(isSuperAdmin
+            ? ([
+                ['ai', 'AI Teacher'],
+                ['settings', 'Global Settings'],
+                ['audit', 'Audit Logs'],
+              ] as const)
+            : []),
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setTab(key)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              tab === key
+                ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {notice && (
+        <div className="px-4 py-2.5 rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-sm text-teal-900 dark:text-teal-200">
+          {notice}
+        </div>
+      )}
+
+      {tab === 'overview' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+            {[
+              { label: 'Accounts', value: counts.users },
+              { label: 'Students', value: counts.students },
+              { label: 'Quizzes Taken', value: counts.quizzesCompleted },
+              { label: 'Uploaded Files', value: counts.uploads },
+              { label: 'Avg Accuracy', value: `${counts.averageAccuracyPct}%` },
+            ].map((m) => (
+              <div key={m.label} className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29]">
+                <div className="text-xs text-slate-500">{m.label}</div>
+                <div className="text-2xl font-display font-semibold font-mono-num mt-1">{m.value}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5">
+            <h2 className="font-display font-semibold text-base mb-3">Student Monitoring Controls</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
+              Privacy-conscious learning logs only — no webcam, covert microphone, or keystroke monitoring.
+            </p>
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {students.map((s) => (
+                <div key={s.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm">
+                  <div>
+                    <div className="font-medium">{s.fullName} · {s.grade}</div>
+                    <div className="text-xs text-slate-500 font-mono-num">
+                      {s.totalMinutes} min · Level {s.currentLevel} · Streak {s.streakDays}d
+                    </div>
+                  </div>
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleStudentMonitoring(s)}
+                      className={`px-3 py-1 text-xs font-medium rounded-md border ${
+                        s.monitoringEnabled
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Monitoring: {s.monitoringEnabled ? 'ON' : 'OFF'}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5">
+            <h2 className="font-display font-semibold text-base mb-3">Recent Platform Activity</h2>
+            {recentActivity.length === 0 ? (
+              <p className="text-sm text-slate-500">No learning activity recorded yet.</p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                {recentActivity.map((act) => (
+                  <div key={act.id} className="py-2 flex items-center justify-between gap-4">
+                    <span>{act.summary}</span>
+                    <span className="text-xs text-slate-500 font-mono-num shrink-0">
+                      {new Date(act.createdAt).toLocaleString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'users' && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5 overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                <th className="py-2 pr-4 font-medium">Name</th>
+                <th className="py-2 pr-4 font-medium">Email</th>
+                <th className="py-2 pr-4 font-medium">Role</th>
+                <th className="py-2 font-medium">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {usersList.map((u) => (
+                <tr key={u.id}>
+                  <td className="py-2.5 pr-4 font-medium">{u.displayName}</td>
+                  <td className="py-2.5 pr-4 text-slate-500">{u.email}</td>
+                  <td className="py-2.5 pr-4">
+                    {isSuperAdmin ? (
+                      <select
+                        value={u.role}
+                        onChange={(e) => handleRoleChange(u.id, e.target.value as UserRole)}
+                        className="px-2 py-1 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                      >
+                        <option value="user">user (Student)</option>
+                        <option value="parent">parent</option>
+                        <option value="admin">admin</option>
+                        <option value="super_admin">super_admin</option>
+                      </select>
+                    ) : (
+                      <span className="capitalize">{u.role}</span>
+                    )}
+                  </td>
+                  <td className="py-2.5 capitalize">{u.status}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === 'homework' && (
+        <form onSubmit={handleAssignHomework} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-6 space-y-4 max-w-2xl">
+          <h2 className="font-display font-semibold text-base">Assign Chapter Homework</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <select
+              value={hwForm.studentId}
+              onChange={(e) => setHwForm((p) => ({ ...p, studentId: e.target.value }))}
+              className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+            >
+              {students.map((s) => (
+                <option key={s.id} value={s.id}>{s.fullName}</option>
+              ))}
+            </select>
+            <select
+              value={hwForm.chapterId}
+              onChange={(e) => setHwForm((p) => ({ ...p, chapterId: e.target.value }))}
+              className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+            >
+              {chapters.map((c) => (
+                <option key={c.id} value={c.id}>Ch. {c.chapterNumber}: {c.title}</option>
+              ))}
+            </select>
+          </div>
+          <input
+            type="text"
+            required
+            placeholder="Homework title"
+            value={hwForm.title}
+            onChange={(e) => setHwForm((p) => ({ ...p, title: e.target.value }))}
+            className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+          />
+          <textarea
+            required
+            rows={3}
+            placeholder="Instructions for Aaliya..."
+            value={hwForm.instructions}
+            onChange={(e) => setHwForm((p) => ({ ...p, instructions: e.target.value }))}
+            className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+          />
+          <div className="grid grid-cols-2 gap-3">
+            <input
+              type="text"
+              placeholder="Textbook page ref (e.g., p. 71)"
+              value={hwForm.pageRef}
+              onChange={(e) => setHwForm((p) => ({ ...p, pageRef: e.target.value }))}
+              className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+            />
+            <input
+              type="date"
+              required
+              value={hwForm.dueDate}
+              onChange={(e) => setHwForm((p) => ({ ...p, dueDate: e.target.value }))}
+              className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+            />
+          </div>
+          <button
+            type="submit"
+            className="px-5 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800"
+          >
+            Assign Homework
+          </button>
+        </form>
+      )}
+
+      {tab === 'ai' && isSuperAdmin && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-6 space-y-4 max-w-2xl">
+          <h2 className="font-display font-semibold text-base">Customize AI Mathematics Teacher</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Teacher Name</label>
+              <input
+                type="text"
+                value={aiForm.teacherName}
+                onChange={(e) => setAiForm((p) => ({ ...p, teacherName: e.target.value }))}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">3D Avatar Style</label>
+              <select
+                value={aiForm.avatarStyle}
+                onChange={(e) => setAiForm((p) => ({ ...p, avatarStyle: e.target.value as AiConfig['avatarStyle'] }))}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+              >
+                <option value="classic_teal">Classic Teal Kurta</option>
+                <option value="warm_amber">Warm Amber Saree</option>
+                <option value="academic_slate">Academic Slate</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">
+              English Teaching Ratio: <span className="font-mono-num">{aiForm.englishRatioPct}%</span>
+            </label>
+            <input
+              type="range"
+              min={70}
+              max={100}
+              value={aiForm.englishRatioPct}
+              onChange={(e) => setAiForm((p) => ({ ...p, englishRatioPct: Number(e.target.value) }))}
+              className="w-full accent-teal-700"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={aiForm.malayalamAssistEnabled}
+              onChange={(e) => setAiForm((p) => ({ ...p, malayalamAssistEnabled: e.target.checked }))}
+            />
+            Allow optional Malayalam helper explanations
+          </label>
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">Personality Guidance</label>
+            <textarea
+              rows={3}
+              value={aiForm.personality}
+              onChange={(e) => setAiForm((p) => ({ ...p, personality: e.target.value }))}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveAi}
+            className="px-5 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800"
+          >
+            Save AI Teacher Configuration
+          </button>
+        </div>
+      )}
+
+      {tab === 'settings' && isSuperAdmin && settingsForm && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-6 space-y-4 max-w-2xl">
+          <h2 className="font-display font-semibold text-base">Global Application Settings</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Application Name</label>
+              <input
+                type="text"
+                value={settingsForm.appName}
+                onChange={(e) => setSettingsForm((p) => p ? { ...p, appName: e.target.value } : p)}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">School Name</label>
+              <input
+                type="text"
+                value={settingsForm.schoolName}
+                onChange={(e) => setSettingsForm((p) => p ? { ...p, schoolName: e.target.value } : p)}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+              />
+            </div>
+          </div>
+          <div className="space-y-2 text-sm">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={settingsForm.monitoringGlobalEnabled}
+                onChange={(e) => setSettingsForm((p) => p ? { ...p, monitoringGlobalEnabled: e.target.checked } : p)}
+              />
+              Enable global learning activity monitoring
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={settingsForm.notificationsEnabled}
+                onChange={(e) => setSettingsForm((p) => p ? { ...p, notificationsEnabled: e.target.checked } : p)}
+              />
+              Enable lesson and assessment notifications
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={settingsForm.maintenanceMode}
+                onChange={(e) => setSettingsForm((p) => p ? { ...p, maintenanceMode: e.target.checked } : p)}
+              />
+              Maintenance mode
+            </label>
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveSettings}
+            className="px-5 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800"
+          >
+            Save Global Settings
+          </button>
+        </div>
+      )}
+
+      {tab === 'audit' && isSuperAdmin && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5 overflow-x-auto">
+          <h2 className="font-display font-semibold text-base mb-3">Security & Audit Logs</h2>
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                <th className="py-2 pr-4 font-medium">Action</th>
+                <th className="py-2 pr-4 font-medium">Actor</th>
+                <th className="py-2 pr-4 font-medium">Target</th>
+                <th className="py-2 font-medium">Time</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {auditLogs.map((l) => (
+                <tr key={l.id}>
+                  <td className="py-2 pr-4 font-mono-num text-xs">{l.action}</td>
+                  <td className="py-2 pr-4">{l.actorEmail}</td>
+                  <td className="py-2 pr-4 text-xs text-slate-500">{l.targetType} #{l.targetId}</td>
+                  <td className="py-2 text-xs text-slate-500 font-mono-num">
+                    {new Date(l.createdAt).toLocaleString()}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}

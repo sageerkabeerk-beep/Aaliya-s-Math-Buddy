@@ -1,0 +1,36 @@
+import { GoogleGenAI } from '@google/genai';
+
+let cachedClient: GoogleGenAI | null = null;
+
+export function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env['GEMINI_API_KEY'];
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error('GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.');
+  }
+  if (!cachedClient) {
+    cachedClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedClient;
+}
+
+export const TUTOR_MODEL = 'gemini-helium';
+
+export function formatGeminiError(error: unknown): { status: number; message: string } {
+  const raw = error instanceof Error ? error.message : 'Unable to reach the AI teacher service.';
+  if (/API_KEY_INVALID|PERMISSION_DENIED|not configured/i.test(raw)) {
+    return {
+      status: 503,
+      message: 'The AI teacher service key needs to be checked in Settings > Secrets.',
+    };
+  }
+  if (/RESOURCE_EXHAUSTED|429/i.test(raw)) {
+    return {
+      status: 429,
+      message: 'The AI teacher is temporarily busy (rate limit reached). Please try again in a moment.',
+    };
+  }
+  return { status: 502, message: raw };
+}

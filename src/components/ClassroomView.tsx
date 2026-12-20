@@ -1,0 +1,552 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  ChevronRight,
+  Globe,
+  Mic,
+  MicOff,
+  Send,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { authFetch } from '../lib/appwrite.ts';
+import {
+  GENERATED_IMAGES,
+  LESSON_STEPS,
+  type AiConfig,
+  type ChatMessageRow,
+  type StudentProgressRow,
+  type TextbookChapter,
+} from '../types.ts';
+import { Classroom3D, type TeacherExpression } from './Classroom3D.tsx';
+import { VisualDemoPanel } from './VisualDemoPanel.tsx';
+import { ScratchpadCanvas } from './ScratchpadCanvas.tsx';
+
+interface ClassroomViewProps {
+  chapters: TextbookChapter[];
+  activeChapter: TextbookChapter;
+  onSelectChapter: (ch: TextbookChapter) => void;
+  aiConfig: AiConfig | null;
+  progress: StudentProgressRow[];
+  onProgressUpdated: () => void;
+  studentName: string;
+  reducedMotion: boolean;
+  onToggleReducedMotion: () => void;
+  onGoToPractice: (chapterId: string) => void;
+}
+
+const QUICK_COMMANDS = [
+  { label: 'Explain again', text: 'Teacher, please explain this again in a simpler way.', ml: false },
+  { label: 'Easy example', text: 'Please give me an easy real-life Indian example.', ml: false },
+  { label: 'Show on blackboard', text: 'Show me step by step on the blackboard.', ml: false },
+  { label: 'Explain in Malayalam', text: 'Can you briefly explain this concept in Malayalam?', ml: true },
+  { label: 'Another question', text: 'Give me one practice question without telling the answer.', ml: false },
+];
+
+export function ClassroomView({
+  chapters,
+  activeChapter,
+  onSelectChapter,
+  aiConfig,
+  progress,
+  onProgressUpdated,
+  studentName,
+  reducedMotion,
+  onToggleReducedMotion,
+  onGoToPractice,
+}: ClassroomViewProps) {
+  const teacherName = aiConfig?.teacherName ?? 'Meera Teacher';
+  const avatarStyle = aiConfig?.avatarStyle ?? 'classic_teal';
+  const malayalamAllowed = aiConfig?.malayalamAssistEnabled ?? true;
+
+  const chProgress = progress.find((p) => p.chapterId === activeChapter.id);
+  const [activeStep, setActiveStep] = useState<number>(chProgress?.currentStep || 1);
+  const [messages, setMessages] = useState<ChatMessageRow[]>([]);
+  const [input, setInput] = useState('');
+  const [loadingChat, setLoadingChat] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [showMalayalam, setShowMalayalam] = useState(false);
+  const [expression, setExpression] = useState<TeacherExpression>('welcoming');
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [listening, setListening] = useState(false);
+  const [micNote, setMicNote] = useState('');
+  const [blackboardLines, setBlackboardLines] = useState<string[]>([
+    `Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`,
+    `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
+    ...(activeChapter.learningObjectives.slice(0, 2)),
+  ]);
+  const [activeTab, setActiveTab] = useState<'visual' | 'scratchpad'>('visual');
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+
+  useEffect(() => {
+    const p = progress.find((item) => item.chapterId === activeChapter.id);
+    setActiveStep(p?.currentStep || 1);
+    setBlackboardLines([
+      `Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`,
+      `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
+      ...(activeChapter.workedExamples[0]?.steps.slice(0, 3) ?? activeChapter.learningObjectives.slice(0, 2)),
+    ]);
+    setExpression('welcoming');
+    setErrorMsg('');
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await authFetch(`/api/chat/${activeChapter.id}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (cancelled) return;
+        if (Array.isArray(data.messages) && data.messages.length > 0) {
+          setMessages(data.messages);
+          const lastAssistant = [...data.messages].reverse().find((m: ChatMessageRow) => m.role === 'assistant');
+          if (lastAssistant?.blackboardSteps?.length) {
+            setBlackboardLines(lastAssistant.blackboardSteps);
+          }
+        } else {
+          setMessages([
+            {
+              role: 'assistant',
+              messageEn: `Hello ${studentName}! Welcome to Chapter ${activeChapter.chapterNumber}: ${activeChapter.title} (Pages ${activeChapter.startPage}–${activeChapter.endPage}). Don't worry about mistakes — mistakes help us learn! What would you like to explore first?`,
+              messageMl: activeChapter.malayalamSummary,
+              blackboardSteps: activeChapter.learningObjectives.slice(0, 3),
+            },
+          ]);
+        }
+      } catch {
+        // Keep welcome prompt on transient fetch failure
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeChapter.id]);
+
+  const speakText = (text: string, lang: 'en-IN' | 'ml-IN' = 'en-IN') => {
+    if (!voiceEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text.replace(/\n+/g, ' '));
+    utter.lang = lang;
+    utter.rate = 0.94;
+    utter.pitch = 1.04;
+    utter.onstart = () => setIsSpeaking(true);
+    utter.onend = () => setIsSpeaking(false);
+    utter.onerror = () => setIsSpeaking(false);
+    window.speechSynthesis.speak(utter);
+  };
+
+  const stopSpeaking = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setIsSpeaking(false);
+  };
+
+  const handleSend = async (customText?: string, forceMalayalam = false) => {
+    const text = (customText ?? input).trim();
+    if (!text || loadingChat) return;
+    setErrorMsg('');
+    setInput('');
+    setLoadingChat(true);
+    setExpression('explaining');
+
+    const userTurn: ChatMessageRow = {
+      role: 'user',
+      messageEn: text,
+      messageMl: '',
+      blackboardSteps: [],
+    };
+    setMessages((prev) => [...prev, userTurn]);
+
+    try {
+      const res = await authFetch('/api/tutor/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          chapterId: activeChapter.id,
+          message: text,
+          requestMalayalam: forceMalayalam,
+          lessonStep: activeStep,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not reach your teacher right now.');
+      }
+
+      const fullReply = data.followUpQuestion
+        ? `${data.replyEn}\n\n${data.followUpQuestion}`
+        : data.replyEn;
+      const assistantTurn: ChatMessageRow = {
+        role: 'assistant',
+        messageEn: fullReply,
+        messageMl: data.replyMl ?? '',
+        blackboardSteps: data.blackboardSteps ?? [],
+      };
+      setMessages((prev) => [...prev, assistantTurn]);
+      if (Array.isArray(data.blackboardSteps) && data.blackboardSteps.length > 0) {
+        setBlackboardLines(data.blackboardSteps);
+      }
+      if (data.replyMl) setShowMalayalam(true);
+      setExpression((data.expression as TeacherExpression) || 'pointing');
+      speakText(data.replyEn, 'en-IN');
+      onProgressUpdated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
+      setExpression('encouraging');
+    } finally {
+      setLoadingChat(false);
+    }
+  };
+
+  const handleStepComplete = async (stepIndex: number) => {
+    setActiveStep(stepIndex);
+    setExpression(stepIndex >= 8 ? 'celebrating' : 'pointing');
+    try {
+      await authFetch('/api/progress/step', {
+        method: 'POST',
+        body: JSON.stringify({
+          chapterId: activeChapter.id,
+          stepIndex,
+          durationMinutes: 3,
+        }),
+      });
+      onProgressUpdated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save lesson step.');
+    }
+  };
+
+  const toggleVoiceInput = () => {
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setListening(false);
+      return;
+    }
+    const SpeechRec =
+      (window as unknown as Record<string, new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onerror: () => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      }>)['SpeechRecognition'] ||
+      (window as unknown as Record<string, new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onerror: () => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      }>)['webkitSpeechRecognition'];
+
+    if (!SpeechRec) {
+      setMicNote('Voice input is not supported in this browser. Please type your question below.');
+      return;
+    }
+    const rec = new SpeechRec();
+    rec.lang = 'en-IN';
+    rec.interimResults = false;
+    rec.onresult = (event) => {
+      const transcript = event.results?.[0]?.[0]?.transcript ?? '';
+      if (transcript) {
+        setInput(transcript);
+        setMicNote('Voice captured (not recorded or stored). Press Send to ask your teacher.');
+      }
+    };
+    rec.onerror = () => {
+      setMicNote('Microphone permission denied or unavailable.');
+      setListening(false);
+    };
+    rec.onend = () => setListening(false);
+    recognitionRef.current = rec;
+    setListening(true);
+    setMicNote('Listening in English (audio is processed live and never stored)...');
+    rec.start();
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Chapter selector & workspace bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+        <div className="min-w-0">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Mathematics Made Easy – Class 5 · Pages {activeChapter.startPage}–{activeChapter.endPage}
+          </p>
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-slate-50 mt-0.5">
+            Chapter {activeChapter.chapterNumber}: {activeChapter.title}
+          </h1>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={activeChapter.id}
+            onChange={(e) => {
+              const found = chapters.find((c) => c.id === e.target.value);
+              if (found) onSelectChapter(found);
+            }}
+            aria-label="Choose chapter"
+            className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100"
+          >
+            {chapters.map((c) => (
+              <option key={c.id} value={c.id}>
+                Ch. {c.chapterNumber}: {c.title}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={onToggleReducedMotion}
+            className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            {reducedMotion ? 'Motion: Reduced' : 'Motion: Standard'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onGoToPractice(activeChapter.id)}
+            className="inline-flex items-center gap-1 px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap"
+          >
+            Chapter Quiz
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* 10-step methodology strip */}
+      <div className="overflow-x-auto pb-1">
+        <div className="flex items-center gap-1.5 min-w-max">
+          {LESSON_STEPS.map((s) => {
+            const done = (chProgress?.currentStep ?? 0) >= s.step;
+            const current = activeStep === s.step;
+            return (
+              <button
+                key={s.step}
+                type="button"
+                onClick={() => handleStepComplete(s.step)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  current
+                    ? 'bg-teal-700 text-white'
+                    : done
+                      ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                      : 'bg-white dark:bg-[#151E29] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-teal-500'
+                }`}
+              >
+                {done && <CheckCircle2 className="w-3.5 h-3.5" />}
+                <span>{s.step}. {s.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Main split: 3D Classroom + Visual Stage | AI Teacher Dialogue */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="lg:col-span-7 space-y-5">
+          <Classroom3D
+            teacherName={teacherName}
+            avatarStyle={avatarStyle}
+            chapterTitle={`Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`}
+            blackboardLines={blackboardLines}
+            expression={expression}
+            isSpeaking={isSpeaking}
+            visualMode={activeChapter.visualMode}
+            reducedMotion={reducedMotion}
+          />
+
+          <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 w-fit">
+            <button
+              type="button"
+              onClick={() => setActiveTab('visual')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                activeTab === 'visual'
+                  ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Interactive Visual Demo
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('scratchpad')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                activeTab === 'scratchpad'
+                  ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Student Blackboard
+            </button>
+          </div>
+
+          {activeTab === 'visual' ? (
+            <VisualDemoPanel
+              visualMode={activeChapter.visualMode}
+              chapterTitle={activeChapter.title}
+              reducedMotion={reducedMotion}
+            />
+          ) : (
+            <ScratchpadCanvas />
+          )}
+        </div>
+
+        {/* Right column: Bilingual Voice-Enabled AI Teacher */}
+        <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] flex flex-col h-[700px]">
+          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <img
+                src={GENERATED_IMAGES.teacherAvatar}
+                alt={teacherName}
+                referrerPolicy="no-referrer"
+                className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+              />
+              <div className="min-w-0">
+                <div className="font-display font-semibold text-sm truncate">{teacherName}</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  English-first · {malayalamAllowed ? 'Malayalam help ready' : 'English only'}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {malayalamAllowed && (
+                <button
+                  type="button"
+                  onClick={() => setShowMalayalam((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap ${
+                    showMalayalam
+                      ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  മലയാളം
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (voiceEnabled) stopSpeaking();
+                  setVoiceEnabled((v) => !v);
+                }}
+                aria-label="Toggle spoken voice"
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                {voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          {/* Messages */}
+          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            {messages.map((m, idx) => (
+              <div key={m.id ?? idx} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
+                <div
+                  className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap ${
+                    m.role === 'user'
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-slate-50 dark:bg-slate-900/70 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  <div>{m.messageEn}</div>
+                  {m.role === 'assistant' && m.messageMl && showMalayalam && malayalamAllowed && (
+                    <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 text-xs font-malayalam text-teal-800 dark:text-teal-300">
+                      {m.messageMl}
+                      <button
+                        type="button"
+                        onClick={() => speakText(m.messageMl, 'ml-IN')}
+                        className="ml-2 underline text-[11px]"
+                      >
+                        Listen
+                      </button>
+                    </div>
+                  )}
+                  {m.role === 'assistant' && (
+                    <button
+                      type="button"
+                      onClick={() => speakText(m.messageEn, 'en-IN')}
+                      className="mt-2 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-teal-700"
+                    >
+                      <Volume2 className="w-3 h-3" />
+                      Speak aloud
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+            {loadingChat && (
+              <div className="text-xs text-slate-500 dark:text-slate-400 px-2">
+                {teacherName} is writing on the blackboard...
+              </div>
+            )}
+          </div>
+
+          {/* Quick prompts */}
+          <div className="px-4 py-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-1.5">
+            {QUICK_COMMANDS.filter((c) => !c.ml || malayalamAllowed).map((cmd) => (
+              <button
+                key={cmd.label}
+                type="button"
+                onClick={() => handleSend(cmd.text, cmd.ml)}
+                disabled={loadingChat}
+                className="px-2.5 py-1 text-xs rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-teal-50 hover:text-teal-800 dark:hover:bg-teal-950/50 transition-colors whitespace-nowrap"
+              >
+                {cmd.label}
+              </button>
+            ))}
+          </div>
+
+          {errorMsg && (
+            <div className="mx-4 mb-2 px-3 py-2 text-xs rounded-lg bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900">
+              {errorMsg}
+            </div>
+          )}
+
+          {micNote && (
+            <div className="mx-4 mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+              {micNote}
+            </div>
+          )}
+
+          {/* Input composer */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSend();
+            }}
+            className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2"
+          >
+            <button
+              type="button"
+              onClick={toggleVoiceInput}
+              aria-label={listening ? 'Stop microphone' : 'Start voice input'}
+              className={`p-2.5 rounded-lg border shrink-0 transition-colors ${
+                listening
+                  ? 'bg-red-600 text-white border-red-600'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            </button>
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder={`Ask ${teacherName} anything about ${activeChapter.title}...`}
+              className="flex-1 min-w-0 px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
+            />
+            <button
+              type="submit"
+              disabled={loadingChat || !input.trim()}
+              aria-label="Send message"
+              className="p-2.5 rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-40 shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}

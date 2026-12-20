@@ -1,0 +1,6 @@
+{
+  "name": "Aaliya's Math Buddy",
+  "description": "AI-powered Grade 5 personal mathematics learning platform with interactive 3D classroom, bilingual English and Malayalam tutoring, textbook-aligned chapters, adaptive assessments, and parent/admin dashboards.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

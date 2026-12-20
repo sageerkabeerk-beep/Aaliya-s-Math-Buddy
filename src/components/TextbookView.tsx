@@ -1,0 +1,366 @@
+import { useEffect, useState } from 'react';
+import { BookOpen, FileUp, Search } from 'lucide-react';
+import { authFetch, isAppwriteClientConfigured, uploadTextbookFileDirect } from '../lib/appwrite.ts';
+import {
+  GENERATED_IMAGES,
+  type AppUser,
+  type StudentProgressRow,
+  type TextbookChapter,
+  type TextbookUploadRow,
+} from '../types.ts';
+
+interface TextbookViewProps {
+  chapters: TextbookChapter[];
+  progress: StudentProgressRow[];
+  user: AppUser | null;
+  onOpenInClassroom: (chapter: TextbookChapter) => void;
+}
+
+export function TextbookView({ chapters, progress, user, onOpenInClassroom }: TextbookViewProps) {
+  const [search, setSearch] = useState('');
+  const [selected, setSelected] = useState<TextbookChapter | null>(chapters[0] ?? null);
+  const [uploads, setUploads] = useState<TextbookUploadRow[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadPct, setUploadPct] = useState<number>(0);
+  const [uploadMsg, setUploadMsg] = useState('');
+  const [uploadTitle, setUploadTitle] = useState('');
+  const [materialType, setMaterialType] = useState<'textbook' | 'worksheet' | 'exam_paper' | 'school_note'>('textbook');
+  const [bucketId, setBucketId] = useState('textbooks');
+
+  const isAdmin = user?.role === 'super_admin' || user?.role === 'admin';
+
+  useEffect(() => {
+    fetch('/api/public/meta')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && typeof d.storageBucketId === 'string' && d.storageBucketId.trim()) {
+          setBucketId(d.storageBucketId.trim());
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    authFetch('/api/textbooks/uploads')
+      .then((r) => (r.ok ? r.json() : { uploads: [] }))
+      .then((d) => setUploads(d.uploads ?? []))
+      .catch(() => {});
+  }, [user]);
+
+  const filtered = chapters.filter((ch) => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      ch.title.toLowerCase().includes(q) ||
+      ch.summary.toLowerCase().includes(q) ||
+      String(ch.chapterNumber).includes(q)
+    );
+  });
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      setUploadMsg('Please choose a file under 50 MB.');
+      e.target.value = '';
+      return;
+    }
+    setUploading(true);
+    setUploadPct(0);
+    setUploadMsg('');
+    const effectiveTitle = uploadTitle.trim() || file.name;
+    try {
+      let data: { upload: TextbookUploadRow; error?: string };
+
+      if (isAppwriteClientConfigured) {
+        try {
+          const uploaded = await uploadTextbookFileDirect({
+            file,
+            bucketId,
+            onProgress: (pct) => setUploadPct(pct),
+          });
+          const regRes = await authFetch('/api/textbooks/register', {
+            method: 'POST',
+            body: JSON.stringify({
+              storageFileId: uploaded.$id,
+              title: effectiveTitle,
+              materialType,
+              chapterId: selected ? String(selected.id) : '',
+            }),
+          });
+          data = await regRes.json();
+          if (!regRes.ok) throw new Error(data.error || 'Could not register uploaded file.');
+        } catch (directErr) {
+          const code = (directErr as { code?: number })?.code;
+          if ((code === 401 || code === 403) && file.size <= 4 * 1024 * 1024) {
+            const formData = new FormData();
+            formData.append('file', file);
+            formData.append('title', effectiveTitle);
+            formData.append('materialType', materialType);
+            if (selected) formData.append('chapterId', String(selected.id));
+            const res = await authFetch('/api/textbooks/upload', { method: 'POST', body: formData });
+            data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Upload failed.');
+          } else if (code === 401 || code === 403) {
+            throw new Error(
+              'Direct uploads over 4 MB need Create permission on your "textbooks" bucket in Appwrite Console (Storage → textbooks → Settings → Permissions).',
+            );
+          } else {
+            throw directErr;
+          }
+        }
+      } else {
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('title', effectiveTitle);
+        formData.append('materialType', materialType);
+        if (selected) formData.append('chapterId', String(selected.id));
+        const res = await authFetch('/api/textbooks/upload', { method: 'POST', body: formData });
+        data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Upload failed.');
+      }
+
+      setUploads((prev) => [data.upload, ...prev]);
+      setUploadTitle('');
+      setUploadMsg(
+        file.size > 12 * 1024 * 1024
+          ? 'File uploaded safely to Appwrite Storage (AI scanning skipped for files over 12 MB).'
+          : 'File uploaded and analyzed successfully.',
+      );
+    } catch (err) {
+      setUploadMsg(err instanceof Error ? err.message : 'Unable to upload file.');
+    } finally {
+      setUploading(false);
+      setUploadPct(0);
+      e.target.value = '';
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <div className="lg:col-span-8 flex flex-col justify-center">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Mathematics Made Easy – Class 5 · Renu Punhani · Creative Kids Edu Solutions Pvt. Ltd.
+          </p>
+          <h1 className="font-display text-3xl font-semibold text-slate-900 dark:text-slate-50 mt-1">
+            Digital Textbook Knowledge Base
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-300 mt-2 max-w-2xl leading-relaxed">
+            All 14 chapters follow the textbook&apos;s exact sequence and printed page numbers. Study-aid walkthroughs are clearly labelled until your original textbook PDF pages are uploaded and analyzed below.
+          </p>
+          <div className="relative mt-4 max-w-md">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search chapter name, number, or topic..."
+              className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29]"
+            />
+          </div>
+        </div>
+        <div className="lg:col-span-4">
+          <div className="h-44 lg:h-full rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800">
+            <img
+              src={GENERATED_IMAGES.textbookArt}
+              alt="Grade 5 mathematics textbook cover artwork"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Chapter directory & detail split */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="lg:col-span-5 divide-y divide-slate-200 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] overflow-hidden">
+          {filtered.map((ch) => {
+            const p = progress.find((item) => item.chapterId === ch.id);
+            const active = selected?.id === ch.id;
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => setSelected(ch)}
+                className={`w-full text-left px-4 py-3.5 transition-colors flex items-center justify-between gap-3 ${
+                  active
+                    ? 'bg-teal-50 dark:bg-teal-950/40'
+                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                    {ch.chapterNumber}. {ch.title}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                    Pages {ch.startPage}–{ch.endPage}
+                    {p ? ` · ${p.completionPct}% complete` : ''}
+                  </div>
+                </div>
+                <span className="text-xs font-medium text-teal-700 dark:text-teal-400 shrink-0">View</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="lg:col-span-7 space-y-5">
+          {selected && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-6 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                <div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                    Chapter {selected.chapterNumber} · Pages {selected.startPage}–{selected.endPage}
+                  </div>
+                  <h2 className="font-display text-2xl font-semibold mt-1">{selected.title}</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenInClassroom(selected)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap"
+                >
+                  <BookOpen className="w-4 h-4" />
+                  Teach in Classroom
+                </button>
+              </div>
+
+              <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">{selected.summary}</p>
+              {selected.malayalamSummary && (
+                <p className="text-xs font-malayalam text-teal-800 dark:text-teal-300 bg-teal-50/60 dark:bg-teal-950/30 rounded-lg p-3">
+                  {selected.malayalamSummary}
+                </p>
+              )}
+
+              <div>
+                <h3 className="text-sm font-semibold mb-2">Learning Objectives</h3>
+                <ul className="space-y-1.5 text-sm text-slate-600 dark:text-slate-300 list-disc pl-5">
+                  {selected.learningObjectives.map((obj) => (
+                    <li key={obj}>{obj}</li>
+                  ))}
+                </ul>
+              </div>
+
+              {selected.formulas.length > 0 && (
+                <div>
+                  <h3 className="text-sm font-semibold mb-2">Key Rules & Formulas</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {selected.formulas.map((f) => (
+                      <div key={f.label} className="p-3 rounded-lg border border-slate-200 dark:border-slate-700">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">{f.label}</div>
+                        <div className="font-mono-num text-sm font-medium mt-0.5">{f.expression}</div>
+                        {f.note && <div className="text-xs text-slate-500 mt-1">{f.note}</div>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {selected.workedExamples.length > 0 && (
+                <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  {selected.workedExamples.map((ex) => (
+                    <div key={ex.title} className="space-y-2">
+                      <div className="text-xs text-amber-700 dark:text-amber-400 font-medium">
+                        {ex.title} · {ex.pageRef}
+                      </div>
+                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100">{ex.problem}</p>
+                      <ol className="list-decimal pl-5 text-sm text-slate-600 dark:text-slate-300 space-y-1">
+                        {ex.steps.map((st, idx) => (
+                          <li key={idx}>{st}</li>
+                        ))}
+                      </ol>
+                      <div className="text-sm font-semibold text-teal-800 dark:text-teal-300">
+                        Answer: {ex.answer}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Textbook PDF / Worksheet upload panel */}
+          {isAdmin && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <FileUp className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                <div>
+                  <h3 className="font-display font-semibold text-base">Upload Textbook PDF or Worksheet</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Analyze scanned pages (PDF, PNG, JPEG, WebP up to 50 MB via direct chunked Appwrite Storage upload)
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input
+                  type="text"
+                  value={uploadTitle}
+                  onChange={(e) => setUploadTitle(e.target.value)}
+                  placeholder="Material title (e.g., Ch 5 Pages 63–68)"
+                  className="sm:col-span-2 px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                />
+                <select
+                  value={materialType}
+                  onChange={(e) => setMaterialType(e.target.value as typeof materialType)}
+                  className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                >
+                  <option value="textbook">Textbook PDF</option>
+                  <option value="worksheet">Worksheet</option>
+                  <option value="exam_paper">Exam Paper</option>
+                  <option value="school_note">School Note</option>
+                </select>
+              </div>
+              <label className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 cursor-pointer">
+                <FileUp className="w-4 h-4" />
+                {uploading
+                  ? uploadPct > 0 && uploadPct < 100
+                    ? `Uploading ${uploadPct}%...`
+                    : 'Saving & analyzing...'
+                  : 'Choose File & Upload'}
+                <input
+                  type="file"
+                  accept="application/pdf,image/png,image/jpeg,image/webp"
+                  disabled={uploading}
+                  onChange={handleFileUpload}
+                  className="hidden"
+                />
+              </label>
+              {uploadMsg && <p className="text-xs text-slate-600 dark:text-slate-300">{uploadMsg}</p>}
+            </div>
+          )}
+
+          {uploads.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5 space-y-3">
+              <h3 className="font-display font-semibold text-base">Uploaded School Materials</h3>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {uploads.map((u) => (
+                  <div key={u.id} className="py-3 text-sm space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium">{u.title}</span>
+                      <span className="text-xs text-slate-500 font-mono-num">
+                        {u.materialType} · {Math.round(u.fileSize / 1024)} KB
+                      </span>
+                    </div>
+                    {u.extractedPageRef && (
+                      <div className="text-xs text-slate-500">Detected pages: {u.extractedPageRef}</div>
+                    )}
+                    {typeof u.aiAnalysisJson?.['summary'] === 'string' && (
+                      <p className="text-xs text-slate-600 dark:text-slate-300">
+                        {u.aiAnalysisJson['summary']}
+                      </p>
+                    )}
+                    {u.unreadablePages && (
+                      <p className="text-xs text-amber-700 dark:text-amber-400">
+                        Unreadable pages noted: {u.unreadablePages}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

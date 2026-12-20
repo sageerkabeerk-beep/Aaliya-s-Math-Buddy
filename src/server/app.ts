@@ -1,0 +1,1752 @@
+import express, { type Request, type Response } from 'express';
+import multer from 'multer';
+import { ID, Permission, Query, Role } from 'node-appwrite';
+import { InputFile } from 'node-appwrite/file';
+import { z } from 'zod';
+import type { UserRole } from '../types.ts';
+import {
+  COLLECTIONS,
+  DEFAULT_AI_CONFIG,
+  DEFAULT_SETTINGS,
+  ensureAppwriteSeedData,
+  getActiveAiConfig,
+  getAdminAppwrite,
+  getGlobalSettings,
+  getLastAppwriteConfigIssue,
+  invalidateConfigCaches,
+  isAppwriteConfigured,
+  mapChapterDoc,
+  recordAppwriteConfigIssue,
+  recordAuditLog,
+  safeJsonParse,
+  staticChaptersFallback,
+} from './appwrite.ts';
+import {
+  canAccessStudent,
+  requireAuth,
+  requireRole,
+  type AuthRequest,
+} from './appwrite-auth.ts';
+import { formatGeminiError, getGeminiClient, TUTOR_MODEL } from '../lib/gemini.ts';
+
+export const app = express();
+
+app.use(express.json({ limit: '2mb' }));
+
+app.use('/api', (_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+const ALLOWED_UPLOAD_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_INLINE_AI_BYTES = 12 * 1024 * 1024;
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_UPLOAD_MIMES.has(file.mimetype)) cb(null, true);
+    else cb(new Error('Only PDF, PNG, JPEG, and WebP files are allowed (max 50 MB).'));
+  },
+});
+
+function mapProfile(doc: Record<string, unknown>) {
+  return {
+    id: String(doc['$id']),
+    userId: String(doc['userId'] ?? ''),
+    fullName: String(doc['fullName'] ?? 'Aaliya'),
+    school: String(doc['school'] ?? 'The Oxford School, Trivandrum, Kerala'),
+    grade: String(doc['grade'] ?? 'Grade 5'),
+    parentUserId: doc['parentUserId'] ? String(doc['parentUserId']) : null,
+    teacherUserId: doc['teacherUserId'] ? String(doc['teacherUserId']) : null,
+    streakDays: Number(doc['streakDays'] ?? 1),
+    totalMinutes: Number(doc['totalMinutes'] ?? 0),
+    currentLevel: Number(doc['currentLevel'] ?? 1),
+    onboardingComplete: Boolean(doc['onboardingComplete'] ?? false),
+    monitoringEnabled: Boolean(doc['monitoringEnabled'] ?? true),
+    consentGranted: Boolean(doc['consentGranted'] ?? false),
+    weakTopics: safeJsonParse<string[]>(doc['weakTopics'], []),
+    strongTopics: safeJsonParse<string[]>(doc['strongTopics'], []),
+  };
+}
+
+function mapProgress(doc: Record<string, unknown>) {
+  return {
+    id: String(doc['$id']),
+    studentId: String(doc['studentId'] ?? ''),
+    chapterId: String(doc['chapterId'] ?? ''),
+    status: (doc['status'] as 'not_started' | 'in_progress' | 'completed') ?? 'not_started',
+    currentStep: Number(doc['currentStep'] ?? 1),
+    completionPct: Number(doc['completionPct'] ?? 0),
+    accuracyPct: Number(doc['accuracyPct'] ?? 0),
+    correctCount: Number(doc['correctCount'] ?? 0),
+    incorrectCount: Number(doc['incorrectCount'] ?? 0),
+    timeSpentMinutes: Number(doc['timeSpentMinutes'] ?? 0),
+    adaptiveLevel: Number(doc['adaptiveLevel'] ?? 1),
+    lastAccessedAt: String(doc['lastAccessedAt'] ?? doc['$updatedAt'] ?? ''),
+  };
+}
+
+function mapQuestion(doc: Record<string, unknown>, includeAnswer = false) {
+  const base = {
+    id: String(doc['$id']),
+    chapterId: String(doc['chapterId'] ?? ''),
+    difficulty: Number(doc['difficulty'] ?? 1),
+    questionType: String(doc['questionType'] ?? 'mcq'),
+    prompt: String(doc['prompt'] ?? ''),
+    options: safeJsonParse<string[]>(doc['options'], []),
+    hint: String(doc['hint'] ?? ''),
+    pageRef: String(doc['pageRef'] ?? ''),
+    sourceType: (doc['sourceType'] as 'textbook_aligned' | 'ai_supplementary') ?? 'ai_supplementary',
+  };
+  if (!includeAnswer) return base;
+  return {
+    ...base,
+    correctAnswer: String(doc['correctAnswer'] ?? ''),
+    explanationEn: String(doc['explanationEn'] ?? ''),
+    explanationMl: String(doc['explanationMl'] ?? ''),
+  };
+}
+
+async function unlockAchievement(
+  studentId: string,
+  code: string,
+  title: string,
+  description: string,
+) {
+  const { tablesDB, databaseId } = getAdminAppwrite();
+  const existing = await tablesDB.listRows(databaseId, COLLECTIONS.achievements, [
+    Query.equal('studentId', studentId),
+    Query.equal('code', code),
+    Query.limit(1),
+  ]);
+  if (existing.total > 0) return;
+  await tablesDB.createRow(databaseId, COLLECTIONS.achievements, ID.unique(), {
+    studentId,
+    code,
+    title,
+    description,
+    unlockedAt: new Date().toISOString(),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Public health & curriculum catalog
+// ---------------------------------------------------------------------------
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    status: 'ok',
+    backend: 'appwrite',
+    appwriteConfigured: isAppwriteConfigured(),
+  });
+});
+
+app.get('/api/public/meta', async (_req: Request, res: Response) => {
+  try {
+    if (isAppwriteConfigured() && !getLastAppwriteConfigIssue()) {
+      await ensureAppwriteSeedData();
+    }
+    const hasConfigIssue = Boolean(getLastAppwriteConfigIssue());
+    const [aiConfig, settings] = hasConfigIssue
+      ? [DEFAULT_AI_CONFIG, DEFAULT_SETTINGS]
+      : await Promise.all([getActiveAiConfig(), getGlobalSettings()]);
+    res.json({
+      appwriteConfigured: isAppwriteConfigured() && !hasConfigIssue,
+      storageBucketId: (process.env['APPWRITE_STORAGE_BUCKET_ID'] || 'textbooks').trim(),
+      appName: settings.appName,
+      schoolName: settings.schoolName,
+      teacherName: aiConfig.teacherName,
+      avatarStyle: aiConfig.avatarStyle,
+      dailySchedule: settings.dailyScheduleJson,
+      enabledModules: settings.enabledModulesJson,
+      maintenanceMode: settings.maintenanceMode,
+    });
+  } catch (error) {
+    const issue = recordAppwriteConfigIssue(error);
+    if (!issue) console.error('Public meta error:', error);
+    res.json({
+      appwriteConfigured: isAppwriteConfigured() && !issue,
+      storageBucketId: (process.env['APPWRITE_STORAGE_BUCKET_ID'] || 'textbooks').trim(),
+      appName: DEFAULT_SETTINGS.appName,
+      schoolName: DEFAULT_SETTINGS.schoolName,
+      teacherName: DEFAULT_AI_CONFIG.teacherName,
+      avatarStyle: DEFAULT_AI_CONFIG.avatarStyle,
+      dailySchedule: DEFAULT_SETTINGS.dailyScheduleJson,
+      enabledModules: DEFAULT_SETTINGS.enabledModulesJson,
+      maintenanceMode: false,
+    });
+  }
+});
+
+app.get('/api/chapters', async (_req: Request, res: Response) => {
+  try {
+    if (!isAppwriteConfigured() || getLastAppwriteConfigIssue()) {
+      res.json({ chapters: staticChaptersFallback() });
+      return;
+    }
+    await ensureAppwriteSeedData();
+    if (getLastAppwriteConfigIssue()) {
+      res.json({ chapters: staticChaptersFallback() });
+      return;
+    }
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const list = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
+      Query.orderAsc('chapterNumber'),
+      Query.limit(50),
+    ]);
+    res.json({
+      chapters:
+        list.rows.length > 0
+          ? list.rows.map((d) => mapChapterDoc(d as unknown as Record<string, unknown>))
+          : staticChaptersFallback(),
+    });
+  } catch (error) {
+    const issue = recordAppwriteConfigIssue(error);
+    if (!issue) console.error('Failed to load Appwrite chapters:', error);
+    res.json({ chapters: staticChaptersFallback() });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Authenticated profile & preferences
+// ---------------------------------------------------------------------------
+app.get('/api/me', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    await ensureAppwriteSeedData();
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const user = req.appUser!;
+    let profile = null;
+    if (req.studentProfileId) {
+      const pDoc = (await tablesDB.getRow(
+        databaseId,
+        COLLECTIONS.studentProfiles,
+        req.studentProfileId,
+      )) as unknown as Record<string, unknown>;
+      profile = mapProfile(pDoc);
+    }
+
+    const [aiConfig, settings, notifRes] = await Promise.all([
+      getActiveAiConfig(),
+      getGlobalSettings(),
+      tablesDB.listRows(databaseId, COLLECTIONS.notifications, [
+        Query.equal('userId', user.id),
+        Query.orderDesc('$createdAt'),
+        Query.limit(20),
+      ]),
+    ]);
+
+    res.json({
+      user,
+      studentProfile: profile,
+      aiConfig,
+      settings,
+      notifications: notifRes.rows.map((n) => {
+        const d = n as unknown as Record<string, unknown>;
+        return {
+          id: String(d['$id']),
+          userId: String(d['userId'] ?? ''),
+          title: String(d['title'] ?? ''),
+          body: String(d['body'] ?? ''),
+          category: String(d['category'] ?? 'lesson'),
+          isRead: Boolean(d['isRead'] ?? false),
+          createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+        };
+      }),
+    });
+  } catch (error) {
+    console.error('Failed to load /api/me:', error);
+    res.status(500).json({ error: 'Unable to load your profile from Appwrite.' });
+  }
+});
+
+const preferencesSchema = z.object({
+  preferredLanguage: z.enum(['en', 'ml']).optional(),
+  fullName: z.string().trim().min(1).max(80).optional(),
+  onboardingComplete: z.boolean().optional(),
+  consentGranted: z.boolean().optional(),
+});
+
+app.patch('/api/me/preferences', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = preferencesSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid preference values.' });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    if (parsed.data.preferredLanguage) {
+      await tablesDB.updateRow(databaseId, COLLECTIONS.users, req.appUser!.id, {
+        preferredLanguage: parsed.data.preferredLanguage,
+      });
+    }
+    if (req.studentProfileId) {
+      const updates: Record<string, unknown> = { updatedAt: new Date().toISOString() };
+      if (parsed.data.fullName !== undefined) updates['fullName'] = parsed.data.fullName;
+      if (parsed.data.onboardingComplete !== undefined) {
+        updates['onboardingComplete'] = parsed.data.onboardingComplete;
+      }
+      if (parsed.data.consentGranted !== undefined) {
+        updates['consentGranted'] = parsed.data.consentGranted;
+      }
+      await tablesDB.updateRow(
+        databaseId,
+        COLLECTIONS.studentProfiles,
+        req.studentProfileId,
+        updates,
+      );
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Preferences update failed:', error);
+    res.status(500).json({ error: 'Unable to save preferences.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Student progress, history & achievements
+// ---------------------------------------------------------------------------
+app.get('/api/progress', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const requestedStudentId =
+      typeof req.query['studentId'] === 'string' && req.query['studentId'].trim()
+        ? req.query['studentId'].trim()
+        : null;
+    const targetStudentId = requestedStudentId ?? req.studentProfileId;
+    if (!targetStudentId) {
+      res.json({ progress: [], achievements: [], history: [], profile: null });
+      return;
+    }
+    if (!(await canAccessStudent(req.appUser!, targetStudentId))) {
+      res.status(403).json({ error: 'Access denied to this student record.' });
+      return;
+    }
+    const [progRes, achRes, histRes, pDoc] = await Promise.all([
+      tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [
+        Query.equal('studentId', targetStudentId),
+        Query.limit(50),
+      ]),
+      tablesDB.listRows(databaseId, COLLECTIONS.achievements, [
+        Query.equal('studentId', targetStudentId),
+        Query.orderDesc('$createdAt'),
+        Query.limit(50),
+      ]),
+      tablesDB.listRows(databaseId, COLLECTIONS.learningHistory, [
+        Query.equal('studentId', targetStudentId),
+        Query.orderDesc('$createdAt'),
+        Query.limit(40),
+      ]),
+      tablesDB.getRow(databaseId, COLLECTIONS.studentProfiles, targetStudentId),
+    ]);
+
+    res.json({
+      progress: progRes.rows.map((d) => mapProgress(d as unknown as Record<string, unknown>)),
+      achievements: achRes.rows.map((a) => {
+        const d = a as unknown as Record<string, unknown>;
+        return {
+          id: String(d['$id']),
+          studentId: String(d['studentId'] ?? ''),
+          code: String(d['code'] ?? ''),
+          title: String(d['title'] ?? ''),
+          description: String(d['description'] ?? ''),
+          unlockedAt: String(d['unlockedAt'] ?? d['$createdAt'] ?? ''),
+        };
+      }),
+      history: histRes.rows.map((h) => {
+        const d = h as unknown as Record<string, unknown>;
+        return {
+          id: String(d['$id']),
+          studentId: String(d['studentId'] ?? ''),
+          chapterId: d['chapterId'] ? String(d['chapterId']) : null,
+          activityType: String(d['activityType'] ?? ''),
+          summary: String(d['summary'] ?? ''),
+          durationMinutes: Number(d['durationMinutes'] ?? 0),
+          createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+        };
+      }),
+      profile: mapProfile(pDoc as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    console.error('Progress fetch failed:', error);
+    res.status(500).json({ error: 'Unable to load progress.' });
+  }
+});
+
+const progressStepSchema = z.object({
+  chapterId: z.string().trim().min(1).max(128),
+  stepIndex: z.number().int().min(1).max(10),
+  durationMinutes: z.number().int().min(0).max(120).default(2),
+});
+
+app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = progressStepSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid lesson step data.' });
+    return;
+  }
+  const studentId = req.studentProfileId;
+  if (!studentId) {
+    res.status(400).json({ error: 'No student profile linked to this account.' });
+    return;
+  }
+
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const { chapterId, stepIndex, durationMinutes } = parsed.data;
+    const chDoc = (await tablesDB.getRow(
+      databaseId,
+      COLLECTIONS.textbookChapters,
+      chapterId,
+    )) as unknown as Record<string, unknown>;
+    const chTitle = String(chDoc['title'] ?? 'Chapter');
+
+    const existing = await tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [
+      Query.equal('studentId', studentId),
+      Query.equal('chapterId', chapterId),
+      Query.limit(1),
+    ]);
+
+    let saved;
+    if (existing.rows[0]) {
+      const prev = existing.rows[0] as unknown as Record<string, unknown>;
+      const nextStep = Math.max(Number(prev['currentStep'] ?? 0), stepIndex);
+      const completionPct = Math.min(100, Math.round((nextStep / 10) * 100));
+      const status = completionPct >= 100 ? 'completed' : 'in_progress';
+      saved = await tablesDB.updateRow(
+        databaseId,
+        COLLECTIONS.studentProgress,
+        String(prev['$id']),
+        {
+          currentStep: nextStep,
+          completionPct,
+          status,
+          timeSpentMinutes: Number(prev['timeSpentMinutes'] ?? 0) + durationMinutes,
+          lastAccessedAt: new Date().toISOString(),
+        },
+      );
+    } else {
+      const completionPct = Math.min(100, Math.round((stepIndex / 10) * 100));
+      saved = await tablesDB.createRow(
+        databaseId,
+        COLLECTIONS.studentProgress,
+        ID.unique(),
+        {
+          studentId,
+          chapterId,
+          currentStep: stepIndex,
+          completionPct,
+          status: completionPct >= 100 ? 'completed' : 'in_progress',
+          accuracyPct: 0,
+          correctCount: 0,
+          incorrectCount: 0,
+          timeSpentMinutes: durationMinutes,
+          adaptiveLevel: 1,
+          lastAccessedAt: new Date().toISOString(),
+        },
+      );
+    }
+
+    const pDoc = (await tablesDB.getRow(
+      databaseId,
+      COLLECTIONS.studentProfiles,
+      studentId,
+    )) as unknown as Record<string, unknown>;
+    await tablesDB.updateRow(databaseId, COLLECTIONS.studentProfiles, studentId, {
+      totalMinutes: Number(pDoc['totalMinutes'] ?? 0) + durationMinutes,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const settings = await getGlobalSettings();
+    if (settings.monitoringGlobalEnabled) {
+      await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
+        studentId,
+        chapterId,
+        activityType: 'lesson_step',
+        summary: `Completed Step ${stepIndex}/10 in ${chTitle}`,
+        durationMinutes,
+        metadata: JSON.stringify({ stepIndex }),
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    await unlockAchievement(
+      studentId,
+      'first_lesson_step',
+      'First Step Explorer',
+      'Started your first guided lesson inside the virtual classroom.',
+    );
+    if (stepIndex === 10) {
+      await unlockAchievement(
+        studentId,
+        `chapter_done_${chapterId}`,
+        `Mastered ${chTitle}`,
+        'Completed all 10 steps of a textbook chapter.',
+      );
+    }
+
+    res.json({ progress: mapProgress(saved as unknown as Record<string, unknown>) });
+  } catch (error) {
+    console.error('Progress step update failed:', error);
+    res.status(500).json({ error: 'Unable to save lesson progress.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// AI Teacher Chat (Gemini Interactions API, server-side only)
+// ---------------------------------------------------------------------------
+app.get('/api/chat/:chapterId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const studentId = req.studentProfileId;
+  const chapterId = String(req.params['chapterId'] ?? '').trim();
+  if (!studentId || !chapterId) {
+    res.json({ messages: [] });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const list = await tablesDB.listRows(databaseId, COLLECTIONS.chatMessages, [
+      Query.equal('studentId', studentId),
+      Query.equal('chapterId', chapterId),
+      Query.orderAsc('$createdAt'),
+      Query.limit(50),
+    ]);
+    res.json({
+      messages: list.rows.map((m) => {
+        const d = m as unknown as Record<string, unknown>;
+        return {
+          id: String(d['$id']),
+          role: (d['role'] as 'user' | 'assistant') ?? 'assistant',
+          messageEn: String(d['messageEn'] ?? ''),
+          messageMl: String(d['messageMl'] ?? ''),
+          blackboardSteps: safeJsonParse<string[]>(d['blackboardSteps'], []),
+          visualMode: String(d['visualMode'] ?? ''),
+          createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+        };
+      }),
+    });
+  } catch (error) {
+    console.error('Chat history load failed:', error);
+    res.status(500).json({ error: 'Failed to load conversation history.' });
+  }
+});
+
+const tutorChatSchema = z.object({
+  chapterId: z.string().trim().min(1).max(128),
+  message: z.string().trim().min(1).max(1500),
+  requestMalayalam: z.boolean().optional(),
+  lessonStep: z.number().int().min(1).max(10).optional(),
+});
+
+app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = tutorChatSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please type or speak a question for your teacher.' });
+    return;
+  }
+  const studentId = req.studentProfileId;
+  if (!studentId) {
+    res.status(400).json({ error: 'No student profile linked to this account.' });
+    return;
+  }
+
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const { chapterId, message, requestMalayalam = false, lessonStep = 1 } = parsed.data;
+    const [chDoc, aiConfig, pDoc, historyRes] = await Promise.all([
+      tablesDB.getRow(databaseId, COLLECTIONS.textbookChapters, chapterId),
+      getActiveAiConfig(),
+      tablesDB.getRow(databaseId, COLLECTIONS.studentProfiles, studentId),
+      tablesDB.listRows(databaseId, COLLECTIONS.chatMessages, [
+        Query.equal('studentId', studentId),
+        Query.equal('chapterId', chapterId),
+        Query.orderDesc('$createdAt'),
+        Query.limit(8),
+      ]),
+    ]);
+
+    const chapter = mapChapterDoc(chDoc as unknown as Record<string, unknown>);
+    const studentName = String((pDoc as unknown as Record<string, unknown>)['fullName'] ?? 'Aaliya');
+    const teacherName = aiConfig.teacherName;
+
+    const systemInstruction = `You are ${teacherName}, an experienced, patient Grade 5 mathematics teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
+Personality: ${aiConfig.personality}
+${aiConfig.systemPromptAddon}
+Textbook Reference: Mathematics Made Easy – Class 5 by Renu Punhani (Creative Kids Edu Solutions Pvt. Ltd.).
+Current Chapter: Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}).
+Summary: ${chapter.summary}
+Current Lesson Step: ${lessonStep}/10.
+Rules:
+1. Never just give the final answer without teaching step-by-step.
+2. English-first (${aiConfig.englishRatioPct}%).
+3. Malayalam: ${aiConfig.malayalamAssistEnabled ? `Fill replyMl ONLY when requested (${requestMalayalam ? 'REQUESTED' : 'auto-check'}) or student is confused.` : 'Disabled; keep replyMl empty.'}
+4. Use familiar Indian daily life contexts and INR (₹).
+5. Return valid JSON matching the schema.`;
+
+    const transcript = [...historyRes.rows]
+      .reverse()
+      .map((m) => {
+        const d = m as unknown as Record<string, unknown>;
+        return `${d['role'] === 'user' ? studentName : teacherName}: ${d['messageEn']}`;
+      })
+      .join('\n');
+
+    const ai = getGeminiClient();
+    const interaction = await ai.interactions.create({
+      model: TUTOR_MODEL,
+      system_instruction: systemInstruction,
+      input: transcript
+        ? `Recent conversation:\n${transcript}\n\n${studentName}: ${message}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`
+        : `${studentName}: ${message}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            replyEn: { type: 'string' },
+            replyMl: { type: 'string' },
+            blackboardSteps: { type: 'array', items: { type: 'string' } },
+            visualHint: { type: 'string' },
+            followUpQuestion: { type: 'string' },
+            expression: {
+              type: 'string',
+              enum: ['welcoming', 'explaining', 'pointing', 'encouraging', 'celebrating'],
+            },
+          },
+          required: ['replyEn', 'replyMl', 'blackboardSteps', 'visualHint', 'followUpQuestion', 'expression'],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim() ?? '{}';
+    const replyData = safeJsonParse(rawText, {
+      replyEn: rawText || `Great question, ${studentName}! Let's work through it on the blackboard.`,
+      replyMl: '',
+      blackboardSteps: [`Ch. ${chapter.chapterNumber}: ${chapter.title}`, 'Read carefully step by step.'],
+      visualHint: 'Check the interactive model next to the blackboard.',
+      followUpQuestion: 'What step would you like to try first?',
+      expression: 'explaining',
+    });
+
+    const now = new Date().toISOString();
+    await tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
+      studentId,
+      chapterId,
+      role: 'user',
+      messageEn: message,
+      messageMl: '',
+      blackboardSteps: '[]',
+      visualMode: chapter.visualMode,
+      createdAt: now,
+    });
+    await tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
+      studentId,
+      chapterId,
+      role: 'assistant',
+      messageEn: replyData.followUpQuestion
+        ? `${replyData.replyEn}\n\n${replyData.followUpQuestion}`
+        : replyData.replyEn,
+      messageMl: replyData.replyMl ?? '',
+      blackboardSteps: JSON.stringify(replyData.blackboardSteps ?? []),
+      visualMode: chapter.visualMode,
+      createdAt: new Date().toISOString(),
+    });
+    await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
+      studentId,
+      chapterId,
+      activityType: 'chat_turn',
+      summary: `Asked ${teacherName} about ${chapter.title}`,
+      durationMinutes: 1,
+      metadata: JSON.stringify({ requestMalayalam }),
+      createdAt: new Date().toISOString(),
+    });
+
+    res.json(replyData);
+  } catch (error) {
+    console.error('Gemini tutor error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Adaptive Quizzes & Server-side Grading
+// ---------------------------------------------------------------------------
+app.get('/api/questions', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    await ensureAppwriteSeedData();
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const queries: string[] = [Query.limit(30)];
+    if (typeof req.query['chapterId'] === 'string' && req.query['chapterId'].trim()) {
+      queries.push(Query.equal('chapterId', req.query['chapterId'].trim()));
+    }
+    const diff = Number(req.query['difficulty']);
+    if (Number.isInteger(diff) && diff >= 1 && diff <= 3) {
+      queries.push(Query.equal('difficulty', diff));
+    }
+    const list = await tablesDB.listRows(databaseId, COLLECTIONS.quizQuestions, queries);
+    res.json({
+      questions: list.rows.map((q) =>
+        mapQuestion(q as unknown as Record<string, unknown>, false),
+      ),
+    });
+  } catch (error) {
+    console.error('Questions fetch error:', error);
+    res.status(500).json({ error: 'Unable to load practice questions.' });
+  }
+});
+
+const generateQuizSchema = z.object({
+  chapterId: z.string().trim().min(1).max(128),
+  difficulty: z.number().int().min(1).max(3).default(1),
+  count: z.number().int().min(1).max(5).default(3),
+});
+
+app.post('/api/questions/generate', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = generateQuizSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid question generation request.' });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const { chapterId, difficulty, count } = parsed.data;
+    const chDoc = await tablesDB.getRow(databaseId, COLLECTIONS.textbookChapters, chapterId);
+    const chapter = mapChapterDoc(chDoc as unknown as Record<string, unknown>);
+    const diffLabel = difficulty === 1 ? 'Easy' : difficulty === 2 ? 'Intermediate' : 'Advanced Challenge';
+
+    const ai = getGeminiClient();
+    const interaction = await ai.interactions.create({
+      model: TUTOR_MODEL,
+      system_instruction:
+        'Generate accurate Grade 5 math multiple-choice questions using Indian daily-life contexts (INR ₹, kg, km, L). Verify every calculation carefully.',
+      input: `Generate exactly ${count} multiple-choice Grade 5 math questions for Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) at difficulty ${diffLabel}.`,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            questions: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  prompt: { type: 'string' },
+                  options: { type: 'array', items: { type: 'string' } },
+                  correctAnswer: { type: 'string' },
+                  hint: { type: 'string' },
+                  explanationEn: { type: 'string' },
+                  explanationMl: { type: 'string' },
+                },
+                required: ['prompt', 'options', 'correctAnswer', 'hint', 'explanationEn', 'explanationMl'],
+              },
+            },
+          },
+          required: ['questions'],
+        },
+      },
+    });
+
+    const parsedJson = safeJsonParse<{ questions?: Array<Record<string, unknown>> }>(
+      interaction.output_text?.trim() ?? '{}',
+      { questions: [] },
+    );
+
+    const created = [];
+    for (const q of (parsedJson.questions ?? []).slice(0, count)) {
+      if (!q['prompt'] || !Array.isArray(q['options']) || !q['correctAnswer']) continue;
+      const doc = await tablesDB.createRow(databaseId, COLLECTIONS.quizQuestions, ID.unique(), {
+        chapterId,
+        difficulty,
+        questionType: 'mcq',
+        prompt: String(q['prompt']),
+        options: JSON.stringify((q['options'] as unknown[]).map(String)),
+        correctAnswer: String(q['correctAnswer']),
+        hint: String(q['hint'] ?? ''),
+        explanationEn: String(q['explanationEn'] ?? ''),
+        explanationMl: String(q['explanationMl'] ?? ''),
+        pageRef: `AI Supplementary · Aligned to Ch. ${chapter.chapterNumber} (pp. ${chapter.startPage}–${chapter.endPage})`,
+        sourceType: 'ai_supplementary',
+        createdByUserId: req.appUser!.id,
+      });
+      created.push(mapQuestion(doc as unknown as Record<string, unknown>, false));
+    }
+    res.json({ questions: created });
+  } catch (error) {
+    console.error('Question generation failed:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+const submitQuizSchema = z.object({
+  chapterId: z.string().trim().max(128).nullable().optional(),
+  assessmentType: z
+    .enum(['daily', 'chapter', 'weekly', 'monthly', 'mental_math', 'diagnostic'])
+    .default('chapter'),
+  durationSeconds: z.number().int().min(0).max(7200).default(0),
+  answers: z
+    .array(
+      z.object({
+        questionId: z.string().trim().min(1).max(128),
+        selectedAnswer: z.string().max(300),
+      }),
+    )
+    .min(1)
+    .max(50),
+});
+
+app.post('/api/quizzes/submit', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = submitQuizSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid quiz submission.' });
+    return;
+  }
+  const studentId = req.studentProfileId;
+  if (!studentId) {
+    res.status(400).json({ error: 'No student profile linked to this account.' });
+    return;
+  }
+
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const { answers, assessmentType, durationSeconds, chapterId } = parsed.data;
+    const chList = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
+      Query.limit(50),
+    ]);
+    const chNameMap = new Map(
+      chList.rows.map((c) => [String(c.$id), String((c as unknown as Record<string, unknown>)['title'] ?? '')]),
+    );
+
+    let correctCount = 0;
+    const detailed = [];
+    const weakSet = new Set<string>();
+    const strongSet = new Set<string>();
+    let firstChapterId: string | null = null;
+
+    for (const ans of answers) {
+      const qDoc = (await tablesDB.getRow(
+        databaseId,
+        COLLECTIONS.quizQuestions,
+        ans.questionId,
+      )) as unknown as Record<string, unknown>;
+      const q = mapQuestion(qDoc, true) as ReturnType<typeof mapQuestion> & {
+        correctAnswer: string;
+        explanationEn: string;
+        explanationMl: string;
+      };
+      if (!firstChapterId) firstChapterId = q.chapterId;
+      const isCorrect =
+        ans.selectedAnswer.trim().toLowerCase() === q.correctAnswer.trim().toLowerCase();
+      if (isCorrect) {
+        correctCount += 1;
+        strongSet.add(q.chapterId);
+      } else {
+        weakSet.add(q.chapterId);
+      }
+      detailed.push({
+        questionId: q.id,
+        prompt: q.prompt,
+        selectedAnswer: ans.selectedAnswer,
+        correctAnswer: q.correctAnswer,
+        isCorrect,
+        explanationEn: q.explanationEn,
+        explanationMl: q.explanationMl,
+        pageRef: q.pageRef,
+      });
+    }
+
+    const total = detailed.length;
+    const scorePct = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+    const weakConcepts = [...weakSet].map((id) => chNameMap.get(id) ?? id);
+    const strongConcepts = [...strongSet]
+      .filter((id) => !weakSet.has(id))
+      .map((id) => chNameMap.get(id) ?? id);
+
+    const saved = await tablesDB.createRow(databaseId, COLLECTIONS.quizResults, ID.unique(), {
+      studentId,
+      chapterId: chapterId ?? '',
+      assessmentType,
+      totalQuestions: total,
+      correctAnswers: correctCount,
+      scorePct,
+      durationSeconds,
+      weakConcepts: JSON.stringify(weakConcepts),
+      detailedAnswers: JSON.stringify(detailed),
+      createdAt: new Date().toISOString(),
+    });
+
+    const nextAdaptiveLevel = scorePct >= 85 ? 3 : scorePct >= 60 ? 2 : 1;
+    const pDoc = (await tablesDB.getRow(
+      databaseId,
+      COLLECTIONS.studentProfiles,
+      studentId,
+    )) as unknown as Record<string, unknown>;
+    await tablesDB.updateRow(databaseId, COLLECTIONS.studentProfiles, studentId, {
+      currentLevel: nextAdaptiveLevel,
+      weakTopics: JSON.stringify(weakConcepts),
+      strongTopics: JSON.stringify(strongConcepts),
+      ...(assessmentType === 'diagnostic' ? { onboardingComplete: true } : {}),
+      totalMinutes: Number(pDoc['totalMinutes'] ?? 0) + Math.max(1, Math.round(durationSeconds / 60)),
+      updatedAt: new Date().toISOString(),
+    });
+
+    await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
+      studentId,
+      chapterId: chapterId ?? firstChapterId ?? '',
+      activityType: 'quiz',
+      summary: `Completed ${assessmentType} quiz — ${correctCount}/${total} (${scorePct}%)`,
+      durationMinutes: Math.max(1, Math.round(durationSeconds / 60)),
+      metadata: JSON.stringify({ assessmentType, scorePct }),
+      createdAt: new Date().toISOString(),
+    });
+
+    if (scorePct >= 80) {
+      await unlockAchievement(
+        studentId,
+        'quiz_star_80',
+        'High-Accuracy Thinker',
+        'Scored 80% or higher on a Grade 5 mathematics assessment.',
+      );
+    }
+
+    await tablesDB.createRow(databaseId, COLLECTIONS.notifications, ID.unique(), {
+      userId: req.appUser!.id,
+      title: `Assessment Result: ${scorePct}%`,
+      body: `Answered ${correctCount}/${total} correctly.`,
+      category: 'report',
+      isRead: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    res.json({
+      result: {
+        id: saved.$id,
+        studentId,
+        chapterId: chapterId ?? null,
+        assessmentType,
+        totalQuestions: total,
+        correctAnswers: correctCount,
+        scorePct,
+        durationSeconds,
+        weakConcepts,
+        detailedAnswers: detailed,
+        createdAt: saved.$createdAt,
+      },
+      nextAdaptiveLevel,
+      weakConcepts,
+      strongConcepts,
+      detailed,
+    });
+  } catch (error) {
+    console.error('Quiz submission failed:', error);
+    res.status(500).json({ error: 'Unable to save quiz result.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Textbook PDF / Image Uploads (Appwrite Storage + Gemini Multimodal Analysis)
+// ---------------------------------------------------------------------------
+app.get('/api/textbooks/uploads', requireAuth, async (_req: AuthRequest, res: Response) => {
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const list = await tablesDB.listRows(databaseId, COLLECTIONS.textbookUploads, [
+      Query.orderDesc('$createdAt'),
+      Query.limit(50),
+    ]);
+    res.json({
+      uploads: list.rows.map((u) => {
+        const d = u as unknown as Record<string, unknown>;
+        return {
+          id: String(d['$id']),
+          title: String(d['title'] ?? ''),
+          materialType: String(d['materialType'] ?? 'textbook'),
+          chapterId: d['chapterId'] ? String(d['chapterId']) : null,
+          fileName: String(d['fileName'] ?? ''),
+          mimeType: String(d['mimeType'] ?? ''),
+          fileSize: Number(d['fileSize'] ?? 0),
+          aiAnalysisJson: safeJsonParse<Record<string, unknown>>(d['aiAnalysisJson'], {}),
+          extractedPageRef: String(d['extractedPageRef'] ?? ''),
+          unreadablePages: String(d['unreadablePages'] ?? ''),
+          createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+        };
+      }),
+    });
+  } catch (error) {
+    console.error('Uploads list error:', error);
+    res.status(500).json({ error: 'Unable to load uploaded materials.' });
+  }
+});
+
+app.post(
+  '/api/textbooks/upload',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  upload.single('file'),
+  async (req: AuthRequest, res: Response) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Please select a PDF or image file.' });
+      return;
+    }
+
+    const title = String(req.body?.title ?? file.originalname).trim().slice(0, 180);
+    const materialType = ['textbook', 'worksheet', 'exam_paper', 'school_note'].includes(
+      String(req.body?.materialType ?? ''),
+    )
+      ? String(req.body.materialType)
+      : 'textbook';
+    const chapterId = typeof req.body?.chapterId === 'string' ? req.body.chapterId.trim() : '';
+
+    try {
+      const { tablesDB, storage, databaseId, bucketId } = getAdminAppwrite();
+      const inputFile = InputFile.fromBuffer(file.buffer, file.originalname);
+      const uploadedFile = await storage.createFile(bucketId, ID.unique(), inputFile, [
+        Permission.read(Role.users()),
+      ]);
+
+      let aiAnalysis: Record<string, unknown> = {};
+      let extractedPageRef = '';
+      let unreadablePages = '';
+
+      if (file.size <= MAX_INLINE_AI_BYTES) {
+        try {
+          const ai = getGeminiClient();
+          const blockType = file.mimetype === 'application/pdf' ? 'document' : 'image';
+          const interaction = await ai.interactions.create({
+            model: TUTOR_MODEL,
+            store: false,
+            system_instruction:
+              'Extract real Grade 5 math chapter info from the uploaded textbook file. Never invent missing text. Report blurry or unreadable pages in unreadablePages.',
+            input: [
+              { type: blockType, mime_type: file.mimetype, data: file.buffer.toString('base64') },
+              {
+                type: 'text',
+                text: `Analyze this uploaded ${materialType} and return JSON with detectedChapterTitle, printedPages, summary, and unreadablePages.`,
+              },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  detectedChapterTitle: { type: 'string' },
+                  printedPages: { type: 'string' },
+                  summary: { type: 'string' },
+                  unreadablePages: { type: 'string' },
+                },
+                required: ['detectedChapterTitle', 'printedPages', 'summary', 'unreadablePages'],
+              },
+            },
+          });
+          aiAnalysis = safeJsonParse<Record<string, unknown>>(interaction.output_text?.trim() ?? '{}', {});
+          extractedPageRef = String(aiAnalysis['printedPages'] ?? '');
+          unreadablePages = String(aiAnalysis['unreadablePages'] ?? '');
+        } catch (aiErr) {
+          console.error('Gemini document analysis failed:', aiErr);
+          aiAnalysis = { summary: 'File stored in Appwrite Storage; AI analysis could not run yet.' };
+        }
+      } else {
+        aiAnalysis = {
+          summary:
+            'Large file stored safely in Appwrite Storage. Files over 12 MB skip automatic page scanning to stay fast — split by chapter PDF if you want AI page extraction.',
+        };
+      }
+
+      const doc = await tablesDB.createRow(databaseId, COLLECTIONS.textbookUploads, ID.unique(), {
+        uploadedByUserId: req.appUser!.id,
+        title,
+        materialType,
+        chapterId,
+        fileName: file.originalname.slice(0, 200),
+        mimeType: file.mimetype,
+        fileSize: file.size,
+        storageFileId: uploadedFile.$id,
+        aiAnalysisJson: JSON.stringify(aiAnalysis),
+        extractedPageRef,
+        unreadablePages,
+        createdAt: new Date().toISOString(),
+      });
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'textbook_uploaded',
+        targetType: 'textbook_uploads',
+        targetId: doc.$id,
+        details: { title, materialType, storageFileId: uploadedFile.$id },
+      });
+
+      res.status(201).json({
+        upload: {
+          id: doc.$id,
+          title,
+          materialType,
+          chapterId: chapterId || null,
+          fileName: file.originalname,
+          mimeType: file.mimetype,
+          fileSize: file.size,
+          aiAnalysisJson: aiAnalysis,
+          extractedPageRef,
+          unreadablePages,
+          createdAt: doc.$createdAt,
+        },
+      });
+    } catch (error) {
+      console.error('Appwrite upload error:', error);
+      res.status(500).json({ error: 'Unable to upload file to Appwrite Storage.' });
+    }
+  },
+);
+
+const registerUploadSchema = z.object({
+  storageFileId: z.string().trim().min(1).max(128),
+  title: z.string().trim().min(1).max(180),
+  materialType: z.enum(['textbook', 'worksheet', 'exam_paper', 'school_note']).default('textbook'),
+  chapterId: z.string().trim().max(128).optional().default(''),
+});
+
+// Registers a file uploaded directly from browser -> Appwrite Storage (bypasses Vercel 4.5 MB body limit)
+app.post(
+  '/api/textbooks/register',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    const parsed = registerUploadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid upload metadata.' });
+      return;
+    }
+
+    const { storageFileId, title, materialType, chapterId } = parsed.data;
+    try {
+      const { tablesDB, storage, databaseId, bucketId } = getAdminAppwrite();
+      const storedFile = await storage.getFile(bucketId, storageFileId);
+
+      if (!ALLOWED_UPLOAD_MIMES.has(storedFile.mimeType)) {
+        await storage.deleteFile(bucketId, storageFileId).catch(() => {});
+        res.status(400).json({ error: 'Only PDF, PNG, JPEG, and WebP files are allowed.' });
+        return;
+      }
+      if (storedFile.sizeOriginal > MAX_UPLOAD_BYTES) {
+        await storage.deleteFile(bucketId, storageFileId).catch(() => {});
+        res.status(400).json({ error: 'File exceeds the 50 MB upload limit.' });
+        return;
+      }
+
+      let aiAnalysis: Record<string, unknown> = {};
+      let extractedPageRef = '';
+      let unreadablePages = '';
+
+      if (storedFile.sizeOriginal <= MAX_INLINE_AI_BYTES) {
+        try {
+          const downloaded = await storage.getFileDownload(bucketId, storageFileId);
+          const buffer = Buffer.from(downloaded);
+          const ai = getGeminiClient();
+          const blockType = storedFile.mimeType === 'application/pdf' ? 'document' : 'image';
+          const interaction = await ai.interactions.create({
+            model: TUTOR_MODEL,
+            store: false,
+            system_instruction:
+              'Extract real Grade 5 math chapter info from the uploaded textbook file. Never invent missing text. Report blurry or unreadable pages in unreadablePages.',
+            input: [
+              { type: blockType, mime_type: storedFile.mimeType, data: buffer.toString('base64') },
+              {
+                type: 'text',
+                text: `Analyze this uploaded ${materialType} and return JSON with detectedChapterTitle, printedPages, summary, and unreadablePages.`,
+              },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  detectedChapterTitle: { type: 'string' },
+                  printedPages: { type: 'string' },
+                  summary: { type: 'string' },
+                  unreadablePages: { type: 'string' },
+                },
+                required: ['detectedChapterTitle', 'printedPages', 'summary', 'unreadablePages'],
+              },
+            },
+          });
+          aiAnalysis = safeJsonParse<Record<string, unknown>>(interaction.output_text?.trim() ?? '{}', {});
+          extractedPageRef = String(aiAnalysis['printedPages'] ?? '');
+          unreadablePages = String(aiAnalysis['unreadablePages'] ?? '');
+        } catch (aiErr) {
+          console.error('Gemini document analysis failed:', aiErr);
+          aiAnalysis = { summary: 'File stored in Appwrite Storage; AI analysis could not run yet.' };
+        }
+      } else {
+        aiAnalysis = {
+          summary:
+            'Large file stored safely in Appwrite Storage (direct chunked upload). Files over 12 MB skip automatic page scanning to stay fast — split by chapter PDF if you want AI page extraction.',
+        };
+      }
+
+      const doc = await tablesDB.createRow(databaseId, COLLECTIONS.textbookUploads, ID.unique(), {
+        uploadedByUserId: req.appUser!.id,
+        title,
+        materialType,
+        chapterId,
+        fileName: storedFile.name.slice(0, 200),
+        mimeType: storedFile.mimeType,
+        fileSize: storedFile.sizeOriginal,
+        storageFileId: storedFile.$id,
+        aiAnalysisJson: JSON.stringify(aiAnalysis),
+        extractedPageRef,
+        unreadablePages,
+        createdAt: new Date().toISOString(),
+      });
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'textbook_uploaded',
+        targetType: 'textbook_uploads',
+        targetId: doc.$id,
+        details: { title, materialType, storageFileId: storedFile.$id, direct: true },
+      });
+
+      res.status(201).json({
+        upload: {
+          id: doc.$id,
+          title,
+          materialType,
+          chapterId: chapterId || null,
+          fileName: storedFile.name,
+          mimeType: storedFile.mimeType,
+          fileSize: storedFile.sizeOriginal,
+          aiAnalysisJson: aiAnalysis,
+          extractedPageRef,
+          unreadablePages,
+          createdAt: doc.$createdAt,
+        },
+      });
+    } catch (error) {
+      console.error('Register direct upload error:', error);
+      res.status(500).json({ error: 'Unable to register uploaded file in Appwrite.' });
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Reports, Homework, Admin & Super Admin RBAC
+// ---------------------------------------------------------------------------
+app.get('/api/reports/summary', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const user = req.appUser!;
+    let accessibleRes;
+    if (user.role === 'super_admin' || user.role === 'admin') {
+      accessibleRes = await tablesDB.listRows(databaseId, COLLECTIONS.studentProfiles, [Query.limit(20)]);
+    } else if (user.role === 'parent') {
+      accessibleRes = await tablesDB.listRows(databaseId, COLLECTIONS.studentProfiles, [
+        Query.equal('parentUserId', user.id),
+      ]);
+    } else if (req.studentProfileId) {
+      const single = await tablesDB.getRow(databaseId, COLLECTIONS.studentProfiles, req.studentProfileId);
+      accessibleRes = { rows: [single] };
+    } else {
+      accessibleRes = { rows: [] };
+    }
+
+    const students = accessibleRes.rows.map((s) => mapProfile(s as unknown as Record<string, unknown>));
+    const reqSid = typeof req.query['studentId'] === 'string' ? req.query['studentId'].trim() : '';
+    const activeStudent = reqSid ? students.find((s) => s.id === reqSid) ?? null : students[0] ?? null;
+
+    if (!activeStudent) {
+      res.json({ students, activeStudent: null, progress: [], results: [], history: [], chapters: [], homework: [] });
+      return;
+    }
+
+    const [progRes, quizRes, histRes, chRes, hwRes] = await Promise.all([
+      tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [Query.equal('studentId', activeStudent.id), Query.limit(50)]),
+      tablesDB.listRows(databaseId, COLLECTIONS.quizResults, [Query.equal('studentId', activeStudent.id), Query.orderDesc('$createdAt'), Query.limit(20)]),
+      tablesDB.listRows(databaseId, COLLECTIONS.learningHistory, [Query.equal('studentId', activeStudent.id), Query.orderDesc('$createdAt'), Query.limit(50)]),
+      tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [Query.orderAsc('chapterNumber'), Query.limit(50)]),
+      tablesDB.listRows(databaseId, COLLECTIONS.homework, [Query.equal('studentId', activeStudent.id), Query.orderDesc('$createdAt'), Query.limit(30)]),
+    ]);
+
+    res.json({
+      students,
+      activeStudent,
+      progress: progRes.rows.map((p) => mapProgress(p as unknown as Record<string, unknown>)),
+      results: quizRes.rows.map((r) => {
+        const d = r as unknown as Record<string, unknown>;
+        return {
+          id: String(d['$id']),
+          studentId: String(d['studentId'] ?? ''),
+          chapterId: d['chapterId'] ? String(d['chapterId']) : null,
+          assessmentType: String(d['assessmentType'] ?? 'chapter'),
+          totalQuestions: Number(d['totalQuestions'] ?? 0),
+          correctAnswers: Number(d['correctAnswers'] ?? 0),
+          scorePct: Number(d['scorePct'] ?? 0),
+          durationSeconds: Number(d['durationSeconds'] ?? 0),
+          weakConcepts: safeJsonParse<string[]>(d['weakConcepts'], []),
+          detailedAnswers: safeJsonParse<Array<Record<string, unknown>>>(d['detailedAnswers'], []),
+          createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+        };
+      }),
+      history: histRes.rows.map((h) => {
+        const d = h as unknown as Record<string, unknown>;
+        return {
+          id: String(d['$id']),
+          studentId: String(d['studentId'] ?? ''),
+          chapterId: d['chapterId'] ? String(d['chapterId']) : null,
+          activityType: String(d['activityType'] ?? ''),
+          summary: String(d['summary'] ?? ''),
+          durationMinutes: Number(d['durationMinutes'] ?? 0),
+          createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+        };
+      }),
+      chapters: chRes.rows.map((c) => mapChapterDoc(c as unknown as Record<string, unknown>)),
+      homework: hwRes.rows.map((h) => {
+        const d = h as unknown as Record<string, unknown>;
+        return {
+          id: String(d['$id']),
+          studentId: String(d['studentId'] ?? ''),
+          chapterId: String(d['chapterId'] ?? ''),
+          title: String(d['title'] ?? ''),
+          instructions: String(d['instructions'] ?? ''),
+          pageRef: String(d['pageRef'] ?? ''),
+          dueDate: String(d['dueDate'] ?? ''),
+          status: (d['status'] as 'assigned' | 'completed' | 'reviewed') ?? 'assigned',
+          scorePct: d['scorePct'] !== undefined && d['scorePct'] !== null ? Number(d['scorePct']) : null,
+          createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+        };
+      }),
+    });
+  } catch (error) {
+    console.error('Reports error:', error);
+    res.status(500).json({ error: 'Unable to load reports.' });
+  }
+});
+
+const createHomeworkSchema = z.object({
+  studentId: z.string().trim().min(1).max(128),
+  chapterId: z.string().trim().min(1).max(128),
+  title: z.string().trim().min(2).max(180),
+  instructions: z.string().trim().min(2).max(1500),
+  pageRef: z.string().trim().max(100).default(''),
+  dueDate: z.string().trim().min(4).max(32),
+});
+
+app.post(
+  '/api/homework',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    const parsed = createHomeworkSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid homework fields.' });
+      return;
+    }
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const doc = await tablesDB.createRow(databaseId, COLLECTIONS.homework, ID.unique(), {
+        ...parsed.data,
+        assignedByUserId: req.appUser!.id,
+        status: 'assigned',
+        scorePct: 0,
+        createdAt: new Date().toISOString(),
+      });
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'homework_assigned',
+        targetType: 'homework',
+        targetId: doc.$id,
+      });
+      res.status(201).json({ homework: doc });
+    } catch (error) {
+      console.error('Assign homework error:', error);
+      res.status(500).json({ error: 'Unable to assign homework.' });
+    }
+  },
+);
+
+app.patch('/api/homework/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  const hwId = String(req.params['id'] ?? '').trim();
+  if (!hwId) {
+    res.status(400).json({ error: 'Invalid homework ID.' });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const doc = (await tablesDB.getRow(
+      databaseId,
+      COLLECTIONS.homework,
+      hwId,
+    )) as unknown as Record<string, unknown>;
+    if (!(await canAccessStudent(req.appUser!, String(doc['studentId'] ?? '')))) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const isAdmin = req.appUser!.role === 'super_admin' || req.appUser!.role === 'admin';
+    const nextStatus =
+      isAdmin && ['assigned', 'completed', 'reviewed'].includes(String(req.body?.status))
+        ? String(req.body.status)
+        : 'completed';
+    const updated = await tablesDB.updateRow(databaseId, COLLECTIONS.homework, hwId, {
+      status: nextStatus,
+    });
+    res.json({ homework: updated });
+  } catch (error) {
+    console.error('Homework update error:', error);
+    res.status(500).json({ error: 'Unable to update homework.' });
+  }
+});
+
+app.get(
+  '/api/admin/overview',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const [usersRes, studentsRes, quizRes, uploadRes, histRes, settings, aiConfig] =
+        await Promise.all([
+          tablesDB.listRows(databaseId, COLLECTIONS.users, [Query.limit(100)]),
+          tablesDB.listRows(databaseId, COLLECTIONS.studentProfiles, [Query.limit(50)]),
+          tablesDB.listRows(databaseId, COLLECTIONS.quizResults, [Query.limit(100)]),
+          tablesDB.listRows(databaseId, COLLECTIONS.textbookUploads, [Query.limit(100)]),
+          tablesDB.listRows(databaseId, COLLECTIONS.learningHistory, [
+            Query.orderDesc('$createdAt'),
+            Query.limit(30),
+          ]),
+          getGlobalSettings(),
+          getActiveAiConfig(),
+        ]);
+
+      const scores = quizRes.rows.map((q) =>
+        Number((q as unknown as Record<string, unknown>)['scorePct'] ?? 0),
+      );
+      const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 0;
+
+      res.json({
+        counts: {
+          users: usersRes.total,
+          students: studentsRes.total,
+          quizzesCompleted: quizRes.total,
+          uploads: uploadRes.total,
+          averageAccuracyPct: avg,
+        },
+        students: studentsRes.rows.map((s) => mapProfile(s as unknown as Record<string, unknown>)),
+        recentActivity: histRes.rows.map((h) => {
+          const d = h as unknown as Record<string, unknown>;
+          return {
+            id: String(d['$id']),
+            studentId: String(d['studentId'] ?? ''),
+            chapterId: d['chapterId'] ? String(d['chapterId']) : null,
+            activityType: String(d['activityType'] ?? ''),
+            summary: String(d['summary'] ?? ''),
+            durationMinutes: Number(d['durationMinutes'] ?? 0),
+            createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+          };
+        }),
+        settings,
+        aiConfig,
+      });
+    } catch (error) {
+      console.error('Admin overview failed:', error);
+      res.status(500).json({ error: 'Unable to load admin overview.' });
+    }
+  },
+);
+
+app.get(
+  '/api/admin/users',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const queries =
+        req.appUser!.role === 'super_admin'
+          ? [Query.orderDesc('$createdAt'), Query.limit(100)]
+          : [Query.equal('role', ['user', 'parent']), Query.orderDesc('$createdAt'), Query.limit(100)];
+      const list = await tablesDB.listRows(databaseId, COLLECTIONS.users, queries);
+      res.json({
+        users: list.rows.map((u) => {
+          const d = u as unknown as Record<string, unknown>;
+          return {
+            id: String(d['$id']),
+            uid: String(d['uid'] ?? ''),
+            email: String(d['email'] ?? ''),
+            displayName: String(d['displayName'] ?? ''),
+            role: (d['role'] as UserRole) ?? 'user',
+            status: (d['status'] as 'active' | 'suspended') ?? 'active',
+            preferredLanguage: String(d['preferredLanguage'] ?? 'en'),
+          };
+        }),
+      });
+    } catch (error) {
+      console.error('Users list error:', error);
+      res.status(500).json({ error: 'Unable to list users.' });
+    }
+  },
+);
+
+const roleSchema = z.object({
+  role: z.enum(['super_admin', 'admin', 'parent', 'user']).optional(),
+  status: z.enum(['active', 'suspended']).optional(),
+});
+
+app.patch(
+  '/api/admin/users/:id/role',
+  requireAuth,
+  requireRole('super_admin'),
+  async (req: AuthRequest, res: Response) => {
+    const targetId = String(req.params['id'] ?? '').trim();
+    const parsed = roleSchema.safeParse(req.body);
+    if (!targetId || !parsed.success) {
+      res.status(400).json({ error: 'Invalid role update request.' });
+      return;
+    }
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const target = (await tablesDB.getRow(
+        databaseId,
+        COLLECTIONS.users,
+        targetId,
+      )) as unknown as Record<string, unknown>;
+
+      if (
+        target['role'] === 'super_admin' &&
+        ((parsed.data.role && parsed.data.role !== 'super_admin') ||
+          parsed.data.status === 'suspended')
+      ) {
+        const superAdmins = await tablesDB.listRows(databaseId, COLLECTIONS.users, [
+          Query.equal('role', 'super_admin'),
+          Query.equal('status', 'active'),
+          Query.limit(5),
+        ]);
+        if (superAdmins.total <= 1) {
+          res.status(400).json({ error: 'Cannot demote or suspend the last active Super Admin.' });
+          return;
+        }
+      }
+
+      const updated = await tablesDB.updateRow(databaseId, COLLECTIONS.users, targetId, {
+        ...(parsed.data.role ? { role: parsed.data.role } : {}),
+        ...(parsed.data.status ? { status: parsed.data.status } : {}),
+      });
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'user_role_updated',
+        targetType: 'users',
+        targetId,
+        details: { nextRole: parsed.data.role, status: parsed.data.status },
+      });
+
+      res.json({ user: updated });
+    } catch (error) {
+      console.error('Role update failed:', error);
+      res.status(500).json({ error: 'Unable to update user role.' });
+    }
+  },
+);
+
+app.patch(
+  '/api/admin/students/:id/assign',
+  requireAuth,
+  requireRole('super_admin'),
+  async (req: AuthRequest, res: Response) => {
+    const studentId = String(req.params['id'] ?? '').trim();
+    if (!studentId) {
+      res.status(400).json({ error: 'Invalid student ID.' });
+      return;
+    }
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const updates: Record<string, unknown> = { updatedAt: new Date().toISOString() };
+      if (typeof req.body?.monitoringEnabled === 'boolean') {
+        updates['monitoringEnabled'] = req.body.monitoringEnabled;
+      }
+      if (typeof req.body?.parentUserId === 'string') {
+        updates['parentUserId'] = req.body.parentUserId;
+      }
+      if (typeof req.body?.teacherUserId === 'string') {
+        updates['teacherUserId'] = req.body.teacherUserId;
+      }
+      const updated = await tablesDB.updateRow(
+        databaseId,
+        COLLECTIONS.studentProfiles,
+        studentId,
+        updates,
+      );
+      res.json({ student: mapProfile(updated as unknown as Record<string, unknown>) });
+    } catch (error) {
+      console.error('Student update error:', error);
+      res.status(500).json({ error: 'Unable to update student settings.' });
+    }
+  },
+);
+
+const aiConfigSchema = z.object({
+  teacherName: z.string().trim().min(2).max(60),
+  avatarStyle: z.enum(['classic_teal', 'warm_amber', 'academic_slate']),
+  voiceName: z.string().trim().min(2).max(40),
+  personality: z.string().trim().min(10).max(500),
+  englishRatioPct: z.number().int().min(70).max(100),
+  malayalamAssistEnabled: z.boolean(),
+  systemPromptAddon: z.string().trim().max(1000).default(''),
+});
+
+app.patch(
+  '/api/admin/ai-config',
+  requireAuth,
+  requireRole('super_admin'),
+  async (req: AuthRequest, res: Response) => {
+    const parsed = aiConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid AI teacher configuration.' });
+      return;
+    }
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const updated = await tablesDB.updateRow(
+        databaseId,
+        COLLECTIONS.aiConfigurations,
+        'default',
+        {
+          ...parsed.data,
+          updatedByUserId: req.appUser!.id,
+          updatedAt: new Date().toISOString(),
+        },
+      );
+      invalidateConfigCaches();
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'ai_config_updated',
+        targetType: 'ai_configurations',
+        targetId: 'default',
+      });
+      res.json({ aiConfig: updated });
+    } catch (error) {
+      console.error('AI config update error:', error);
+      res.status(500).json({ error: 'Unable to save AI teacher settings.' });
+    }
+  },
+);
+
+app.patch(
+  '/api/admin/settings',
+  requireAuth,
+  requireRole('super_admin'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const body = req.body ?? {};
+      const updated = await tablesDB.updateRow(
+        databaseId,
+        COLLECTIONS.applicationSettings,
+        'global',
+        {
+          appName: String(body.appName ?? DEFAULT_SETTINGS.appName).slice(0, 120),
+          schoolName: String(body.schoolName ?? DEFAULT_SETTINGS.schoolName).slice(0, 200),
+          defaultLanguage: body.defaultLanguage === 'ml' ? 'ml' : 'en',
+          monitoringGlobalEnabled: Boolean(body.monitoringGlobalEnabled ?? true),
+          notificationsEnabled: Boolean(body.notificationsEnabled ?? true),
+          maintenanceMode: Boolean(body.maintenanceMode ?? false),
+          dailyScheduleJson: JSON.stringify(body.dailyScheduleJson ?? DEFAULT_SETTINGS.dailyScheduleJson),
+          enabledModulesJson: JSON.stringify(body.enabledModulesJson ?? DEFAULT_SETTINGS.enabledModulesJson),
+          updatedAt: new Date().toISOString(),
+        },
+      );
+      invalidateConfigCaches();
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'global_settings_updated',
+        targetType: 'application_settings',
+        targetId: 'global',
+      });
+      res.json({ settings: updated });
+    } catch (error) {
+      console.error('Settings update error:', error);
+      res.status(500).json({ error: 'Unable to save global settings.' });
+    }
+  },
+);
+
+app.get(
+  '/api/admin/audit-logs',
+  requireAuth,
+  requireRole('super_admin'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const list = await tablesDB.listRows(databaseId, COLLECTIONS.auditLogs, [
+        Query.orderDesc('$createdAt'),
+        Query.limit(100),
+      ]);
+      res.json({
+        logs: list.rows.map((l) => {
+          const d = l as unknown as Record<string, unknown>;
+          return {
+            id: String(d['$id']),
+            actorEmail: String(d['actorEmail'] ?? 'system'),
+            action: String(d['action'] ?? ''),
+            targetType: String(d['targetType'] ?? ''),
+            targetId: String(d['targetId'] ?? ''),
+            createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+          };
+        }),
+      });
+    } catch (error) {
+      console.error('Audit logs error:', error);
+      res.status(500).json({ error: 'Unable to load audit logs.' });
+    }
+  },
+);
+
+app.get(
+  '/api/admin/export',
+  requireAuth,
+  requireRole('super_admin'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const [chapters, settings, aiConfig, results] = await Promise.all([
+        tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [Query.limit(50)]),
+        getGlobalSettings(),
+        getActiveAiConfig(),
+        tablesDB.listRows(databaseId, COLLECTIONS.quizResults, [Query.limit(200)]),
+      ]);
+      res.setHeader('Content-Disposition', 'attachment; filename="aaliyas-math-buddy-appwrite-export.json"');
+      res.json({
+        exportedAt: new Date().toISOString(),
+        backend: 'appwrite',
+        chapters: chapters.rows,
+        settings,
+        aiConfig,
+        quizResultsSummary: results.rows,
+      });
+    } catch (error) {
+      console.error('Export failed:', error);
+      res.status(500).json({ error: 'Unable to export backup.' });
+    }
+  },
+);
+
+app.use((err: Error, _req: Request, res: Response, _next: express.NextFunction) => {
+  console.error('API error:', err);
+  res.status(400).json({ error: err.message || 'Invalid request.' });
+});

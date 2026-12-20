@@ -1,0 +1,257 @@
+export type UserRole = 'super_admin' | 'admin' | 'parent' | 'user';
+
+export interface AppUser {
+  id: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  status: 'active' | 'suspended';
+  preferredLanguage: string;
+}
+
+export interface StudentProfile {
+  id: string;
+  userId: string;
+  fullName: string;
+  school: string;
+  grade: string;
+  parentUserId: string | null;
+  teacherUserId: string | null;
+  streakDays: number;
+  totalMinutes: number;
+  currentLevel: number;
+  onboardingComplete: boolean;
+  monitoringEnabled: boolean;
+  consentGranted: boolean;
+  weakTopics: string[];
+  strongTopics: string[];
+}
+
+export interface DefinitionItem {
+  term: string;
+  definitionEn: string;
+  definitionMl: string;
+}
+
+export interface FormulaItem {
+  label: string;
+  expression: string;
+  note?: string;
+}
+
+export interface WorkedExample {
+  title: string;
+  pageRef: string;
+  problem: string;
+  steps: string[];
+  answer: string;
+}
+
+export interface TextbookChapter {
+  id: string;
+  chapterNumber: number;
+  title: string;
+  startPage: number;
+  endPage: number;
+  textbookTitle: string;
+  author: string;
+  publisher: string;
+  summary: string;
+  malayalamSummary: string;
+  learningObjectives: string[];
+  keyDefinitions: DefinitionItem[];
+  formulas: FormulaItem[];
+  workedExamples: WorkedExample[];
+  visualMode: string;
+}
+
+export interface LearningLesson {
+  id: string;
+  chapterId: string;
+  lessonOrder: number;
+  title: string;
+  pageRef: string;
+  stepIndex: number;
+  objective: string;
+  contentEn: string;
+  contentMl: string;
+  blackboardSteps: string[];
+  realLifeContext: string;
+  isAiSupplementary: boolean;
+}
+
+export interface StudentProgressRow {
+  id: string;
+  studentId: string;
+  chapterId: string;
+  status: 'not_started' | 'in_progress' | 'completed';
+  currentStep: number;
+  completionPct: number;
+  accuracyPct: number;
+  correctCount: number;
+  incorrectCount: number;
+  timeSpentMinutes: number;
+  adaptiveLevel: number;
+  lastAccessedAt: string;
+}
+
+export interface QuizQuestion {
+  id: string;
+  chapterId: string;
+  difficulty: number;
+  questionType: string;
+  prompt: string;
+  options: string[];
+  hint: string;
+  pageRef: string;
+  sourceType: 'textbook_aligned' | 'ai_supplementary';
+}
+
+export interface QuizResultRow {
+  id: string;
+  studentId: string;
+  chapterId: string | null;
+  assessmentType: string;
+  totalQuestions: number;
+  correctAnswers: number;
+  scorePct: number;
+  durationSeconds: number;
+  weakConcepts: string[];
+  detailedAnswers: Array<{
+    questionId: string;
+    prompt: string;
+    selectedAnswer: string;
+    correctAnswer: string;
+    isCorrect: boolean;
+    explanationEn: string;
+    explanationMl?: string;
+    pageRef?: string;
+  }>;
+  createdAt: string;
+}
+
+export interface HomeworkRow {
+  id: string;
+  studentId: string;
+  chapterId: string;
+  title: string;
+  instructions: string;
+  pageRef: string;
+  dueDate: string;
+  status: 'assigned' | 'completed' | 'reviewed';
+  scorePct: number | null;
+  createdAt: string;
+}
+
+export interface LearningHistoryRow {
+  id: string;
+  studentId: string;
+  chapterId: string | null;
+  activityType: string;
+  summary: string;
+  durationMinutes: number;
+  createdAt: string;
+}
+
+export interface AchievementRow {
+  id: string;
+  studentId: string;
+  code: string;
+  title: string;
+  description: string;
+  unlockedAt: string;
+}
+
+export interface ScheduleBlock {
+  label: string;
+  minutes: number;
+  purpose: string;
+}
+
+export interface EnabledModules {
+  classroom3d: boolean;
+  visualDemos: boolean;
+  voiceTutor: boolean;
+  malayalamAssist: boolean;
+  assessments: boolean;
+  parentPortal: boolean;
+  monitoring: boolean;
+}
+
+export interface AiConfig {
+  configKey: string;
+  teacherName: string;
+  avatarStyle: 'classic_teal' | 'warm_amber' | 'academic_slate';
+  voiceName: string;
+  personality: string;
+  englishRatioPct: number;
+  malayalamAssistEnabled: boolean;
+  systemPromptAddon: string;
+}
+
+export interface AppSettings {
+  settingKey: string;
+  appName: string;
+  schoolName: string;
+  defaultLanguage: 'en' | 'ml';
+  dailyScheduleJson: ScheduleBlock[];
+  monitoringGlobalEnabled: boolean;
+  notificationsEnabled: boolean;
+  maintenanceMode: boolean;
+  enabledModulesJson: EnabledModules;
+}
+
+export interface NotificationRow {
+  id: string;
+  userId: string;
+  title: string;
+  body: string;
+  category: string;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export interface ChatMessageRow {
+  id?: string;
+  role: 'user' | 'assistant';
+  messageEn: string;
+  messageMl: string;
+  blackboardSteps: string[];
+  visualMode?: string;
+  createdAt?: string;
+}
+
+export interface TextbookUploadRow {
+  id: string;
+  title: string;
+  materialType: string;
+  chapterId: string | null;
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  aiAnalysisJson: Record<string, unknown>;
+  extractedPageRef: string;
+  unreadablePages: string;
+  createdAt: string;
+}
+
+export const LESSON_STEPS = [
+  { step: 1, label: 'Introduction' },
+  { step: 2, label: 'Concept' },
+  { step: 3, label: 'Visual Learning' },
+  { step: 4, label: 'Teacher Demo' },
+  { step: 5, label: 'Participation' },
+  { step: 6, label: 'Guided Hints' },
+  { step: 7, label: 'Practice' },
+  { step: 8, label: 'Check' },
+  { step: 9, label: 'Revision' },
+  { step: 10, label: 'Homework' },
+] as const;
+
+export const GENERATED_IMAGES = {
+  classroomBanner: '/src/assets/images/classroom_banner_1797791551945.jpg',
+  teacherAvatar: '/src/assets/images/teacher_avatar_1797791552009.jpg',
+  indianShop: '/src/assets/images/indian_shop_scene_1797791552879.jpg',
+  textbookArt: '/src/assets/images/math_textbook_art_1797791553067.jpg',
+} as const;
