@@ -36,6 +36,7 @@ export default function App() {
   const [authUser, setAuthUser] = useState<Awaited<ReturnType<typeof getCurrentAppwriteUser>>>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [recoveryParams, setRecoveryParams] = useState<{ userId: string; secret: string } | null>(null);
   const [serverAppwriteConfigured, setServerAppwriteConfigured] = useState(true);
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [studentProfile, setStudentProfile] = useState<StudentProfile | null>(null);
@@ -137,9 +138,22 @@ export default function App() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    let urlChanged = false;
     if (params.get('authError') === 'oauth') {
       setErrorMsg('Google sign-in was cancelled or could not complete. Please try again.');
       params.delete('authError');
+      urlChanged = true;
+    }
+    const recUserId = params.get('userId');
+    const recSecret = params.get('secret');
+    if (recUserId && recSecret) {
+      setRecoveryParams({ userId: recUserId, secret: recSecret });
+      setAuthModalOpen(true);
+      params.delete('userId');
+      params.delete('secret');
+      urlChanged = true;
+    }
+    if (urlChanged) {
       const nextSearch = params.toString();
       window.history.replaceState(
         {},
@@ -541,6 +555,8 @@ export default function App() {
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={syncSession}
         serverAppwriteConfigured={serverAppwriteConfigured && isAppwriteClientConfigured}
+        recoveryParams={recoveryParams}
+        onClearRecovery={() => setRecoveryParams(null)}
       />
     </div>
   );

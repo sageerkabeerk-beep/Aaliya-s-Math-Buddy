@@ -95,6 +95,25 @@ export async function sendPasswordRecovery(email: string) {
   });
 }
 
+export async function completePasswordRecovery(
+  userId: string,
+  secret: string,
+  password: string,
+) {
+  return account.updateRecovery({
+    userId,
+    secret,
+    password,
+  });
+}
+
+export async function changeMyPassword(newPassword: string, oldPassword?: string) {
+  return account.updatePassword({
+    password: newPassword,
+    ...(oldPassword ? { oldPassword } : {}),
+  });
+}
+
 export function signInWithGoogleOAuth() {
   const success = `${window.location.origin}/`;
   const failure = `${window.location.origin}/?authError=oauth`;

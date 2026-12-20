@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
 import {
+  completePasswordRecovery,
   isAppwriteClientConfigured,
   sendPasswordRecovery,
   signInWithEmail,
@@ -13,6 +14,8 @@ interface AuthModalProps {
   onClose: () => void;
   onAuthenticated: () => Promise<void> | void;
   serverAppwriteConfigured?: boolean;
+  recoveryParams?: { userId: string; secret: string } | null;
+  onClearRecovery?: () => void;
 }
 
 type AuthMode = 'signin' | 'signup' | 'recovery';
@@ -22,6 +25,8 @@ export function AuthModal({
   onClose,
   onAuthenticated,
   serverAppwriteConfigured = true,
+  recoveryParams = null,
+  onClearRecovery,
 }: AuthModalProps) {
   const [mode, setMode] = useState<AuthMode>('signin');
   const [name, setName] = useState('');
@@ -34,11 +39,13 @@ export function AuthModal({
   if (!isOpen) return null;
 
   const isConfigured = isAppwriteClientConfigured && serverAppwriteConfigured;
+  const isCompletingRecovery = Boolean(recoveryParams?.userId && recoveryParams?.secret);
 
   const switchMode = (next: AuthMode) => {
     setMode(next);
     setErrorMsg('');
     setInfoMsg('');
+    onClearRecovery?.();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -52,7 +59,18 @@ export function AuthModal({
     setInfoMsg('');
 
     try {
-      if (mode === 'signin') {
+      if (isCompletingRecovery && recoveryParams) {
+        if (password.length < 8) {
+          setErrorMsg('New password must be at least 8 characters long.');
+          setSubmitting(false);
+          return;
+        }
+        await completePasswordRecovery(recoveryParams.userId, recoveryParams.secret, password);
+        onClearRecovery?.();
+        setPassword('');
+        setMode('signin');
+        setInfoMsg('Password updated successfully. You can now sign in with your new password.');
+      } else if (mode === 'signin') {
         await signInWithEmail(email, password);
         await onAuthenticated();
         onClose();
@@ -109,11 +127,13 @@ export function AuthModal({
               id="auth-modal-title"
               className="font-display text-2xl font-semibold text-slate-900 dark:text-slate-50 mt-0.5"
             >
-              {mode === 'signin'
-                ? 'Welcome back'
-                : mode === 'signup'
-                  ? 'Create account'
-                  : 'Reset password'}
+              {isCompletingRecovery
+                ? 'Set new password'
+                : mode === 'signin'
+                  ? 'Welcome back'
+                  : mode === 'signup'
+                    ? 'Create account'
+                    : 'Reset password'}
             </h2>
           </div>
           <button
@@ -191,42 +211,48 @@ export function AuthModal({
             </div>
           )}
 
-          <div>
-            <label
-              htmlFor="auth-email"
-              className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
-            >
-              Email Address
-            </label>
-            <input
-              id="auth-email"
-              type="email"
-              required
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@example.com"
-              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
-            />
-          </div>
+          {!isCompletingRecovery && (
+            <div>
+              <label
+                htmlFor="auth-email"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
+              >
+                Email Address
+              </label>
+              <input
+                id="auth-email"
+                type="email"
+                required
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
+              />
+            </div>
+          )}
 
-          {mode !== 'recovery' && (
+          {(isCompletingRecovery || mode !== 'recovery') && (
             <div>
               <label
                 htmlFor="auth-password"
                 className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
               >
-                Password
+                {isCompletingRecovery ? 'New Password' : 'Password'}
               </label>
               <input
                 id="auth-password"
                 type="password"
                 required
                 minLength={8}
-                autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                autoComplete={
+                  isCompletingRecovery || mode === 'signup' ? 'new-password' : 'current-password'
+                }
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === 'signup' ? 'At least 8 characters' : 'Your password'}
+                placeholder={
+                  isCompletingRecovery || mode === 'signup' ? 'At least 8 characters' : 'Your password'
+                }
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
               />
             </div>
@@ -239,15 +265,17 @@ export function AuthModal({
           >
             {submitting
               ? 'Please wait...'
-              : mode === 'signin'
-                ? 'Sign In'
-                : mode === 'signup'
-                  ? 'Create Account'
-                  : 'Send Recovery Email'}
+              : isCompletingRecovery
+                ? 'Update Password'
+                : mode === 'signin'
+                  ? 'Sign In'
+                  : mode === 'signup'
+                    ? 'Create Account'
+                    : 'Send Recovery Email'}
           </button>
         </form>
 
-        {mode !== 'recovery' && (
+        {!isCompletingRecovery && mode !== 'recovery' && (
           <>
             <div className="relative flex items-center gap-3">
               <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
