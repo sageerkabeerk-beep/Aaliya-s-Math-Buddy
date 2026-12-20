@@ -455,8 +455,8 @@ export async function provisionAppwriteSchema({
         storage.createBucket(
           bucketId,
           'Textbooks & Materials',
-          [Permission.read(Role.users())],
-          true,
+          [Permission.read(Role.users()), Permission.create(Role.users())],
+          false,
           true,
           50 * 1024 * 1024,
           ['pdf', 'png', 'jpg', 'jpeg', 'webp'],

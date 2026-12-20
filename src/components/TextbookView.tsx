@@ -103,8 +103,13 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
             data = await res.json();
             if (!res.ok) throw new Error(data.error || 'Upload failed.');
           } else if (code === 401 || code === 403) {
+            const detail =
+              directErr instanceof Error && directErr.message ? directErr.message : '';
+            const isGuest = /role:\s*guests|missing scopes/i.test(detail);
             throw new Error(
-              'Direct uploads over 4 MB need Create permission on your "textbooks" bucket in Appwrite Console (Storage → textbooks → Settings → Permissions).',
+              isGuest
+                ? `Appwrite did not recognize your signed-in session for Storage upload (${detail}). Please sign out and sign back in, and confirm your hostname is added under Appwrite → Overview → Platforms → Web App.`
+                : `Upload rejected by Appwrite (${detail || '401/403'}). Check Storage → "${bucketId}" → Settings → Permissions (add Create for Users, or ensure your user role is included).`,
             );
           } else {
             throw directErr;

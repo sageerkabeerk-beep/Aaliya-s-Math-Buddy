@@ -1,4 +1,4 @@
-import { Account, Client, ID, OAuthProvider, Permission, Role, Storage, type UploadProgress } from 'appwrite';
+import { Account, Client, ID, OAuthProvider, Storage, type UploadProgress } from 'appwrite';
 
 const DEFAULT_ENDPOINT = 'https://fra.cloud.appwrite.io/v1';
 const DEFAULT_PROJECT_ID = '6b2823c300390f9d9c9b';
@@ -36,7 +36,6 @@ export async function uploadTextbookFileDirect(params: {
     bucketId,
     fileId: ID.unique(),
     file,
-    permissions: [Permission.read(Role.users())],
     onProgress: (progress: UploadProgress) => {
       if (onProgress && typeof progress.progress === 'number') {
         onProgress(Math.round(progress.progress));
