@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 
 let cachedClient: GoogleGenAI | null = null;
+let cachedAudioClient: GoogleGenAI | null = null;
 
 export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env['GEMINI_API_KEY'];
@@ -14,6 +15,22 @@ export function getGeminiClient(): GoogleGenAI {
     });
   }
   return cachedClient;
+}
+
+// TTS and transcription models (gemini-3.8-flash-lite-tts, gemini-3.8-flash-tts) require v1beta.
+export function getGeminiAudioClient(): GoogleGenAI {
+  const apiKey = process.env['GEMINI_API_KEY'];
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error('GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.');
+  }
+  if (!cachedAudioClient) {
+    cachedAudioClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedAudioClient;
 }
 
 export const TUTOR_MODEL = 'gemini-helium';

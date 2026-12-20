@@ -27,7 +27,13 @@ import {
   requireRole,
   type AuthRequest,
 } from './appwrite-auth.ts';
-import { formatGeminiError, getGeminiClient, TUTOR_MODEL } from '../lib/gemini.ts';
+import {
+  formatGeminiError,
+  getGeminiAudioClient,
+  getGeminiClient,
+  TUTOR_MODEL,
+} from '../lib/gemini.ts';
+import { cleanTextForSpeech, resolveVoiceModel } from '../lib/voice-models.ts';
 
 export const app = express();
 
@@ -672,6 +678,120 @@ Rules:
     res.json(replyData);
   } catch (error) {
     console.error('Gemini tutor error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Realistic Teacher Voice Synthesis (Gemini 3.8 TTS · en-IN & ml-IN)
+// ---------------------------------------------------------------------------
+const ttsCache = new Map<string, { audioBase64: string; mimeType: string }>();
+const MAX_TTS_CACHE = 36;
+
+const ttsSchema = z.object({
+  text: z.string().trim().min(1).max(1600),
+  language: z.enum(['en-IN', 'ml-IN']).default('en-IN'),
+  voiceId: z.string().trim().max(40).optional(),
+});
+
+app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = ttsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please provide text for voice playback.' });
+    return;
+  }
+
+  try {
+    const aiConfig = await getActiveAiConfig();
+    const voice = resolveVoiceModel(parsed.data.voiceId || aiConfig.voiceName);
+    const language = parsed.data.language;
+
+    if (language === 'ml-IN' && !aiConfig.malayalamAssistEnabled) {
+      res.status(403).json({ error: 'Malayalam voiceover is currently turned off by the admin.' });
+      return;
+    }
+
+    if (voice.engine === 'browser' || !voice.geminiModel || !voice.geminiVoice) {
+      res.json({ fallback: 'browser', voiceId: voice.id, language });
+      return;
+    }
+
+    const spokenText = cleanTextForSpeech(parsed.data.text, language);
+    if (!spokenText) {
+      res.status(400).json({ error: 'No speakable text found.' });
+      return;
+    }
+
+    const cacheKey = `${voice.id}|${language}|${spokenText}`;
+    const cached = ttsCache.get(cacheKey);
+    if (cached) {
+      // Refresh LRU position
+      ttsCache.delete(cacheKey);
+      ttsCache.set(cacheKey, cached);
+      res.json({
+        audioBase64: cached.audioBase64,
+        mimeType: cached.mimeType,
+        voiceId: voice.id,
+        model: voice.geminiModel,
+        language,
+        cached: true,
+      });
+      return;
+    }
+
+    const audioAi = getGeminiAudioClient();
+    const style = language === 'ml-IN' ? voice.mlStyle : voice.enStyle;
+
+    const interaction = await audioAi.interactions.create({
+      model: voice.geminiModel,
+      input: [
+        {
+          type: 'text',
+          text: spokenText,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style,
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
+          {
+            language,
+            voice: voice.geminiVoice,
+          },
+        ],
+      },
+      store: false,
+    });
+
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      res.status(502).json({ error: 'Voice generator did not return audio data.' });
+      return;
+    }
+
+    const mimeType = audio.mime_type || 'audio/wav';
+    if (ttsCache.size >= MAX_TTS_CACHE) {
+      const oldestKey = ttsCache.keys().next().value;
+      if (oldestKey) ttsCache.delete(oldestKey);
+    }
+    ttsCache.set(cacheKey, { audioBase64: audio.data, mimeType });
+
+    res.json({
+      audioBase64: audio.data,
+      mimeType,
+      voiceId: voice.id,
+      model: voice.geminiModel,
+      language,
+      cached: false,
+    });
+  } catch (error) {
+    console.error('Gemini TTS error:', error);
     const formatted = formatGeminiError(error);
     res.status(formatted.status).json({ error: formatted.message });
   }

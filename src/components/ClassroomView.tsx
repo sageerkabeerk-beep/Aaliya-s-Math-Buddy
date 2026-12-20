@@ -6,10 +6,15 @@ import {
   Mic,
   MicOff,
   Send,
+  Square,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { authFetch } from '../lib/appwrite.ts';
+import {
+  resolveVoiceModel,
+  VOICE_MODEL_OPTIONS,
+} from '../lib/voice-models.ts';
 import {
   GENERATED_IMAGES,
   LESSON_STEPS,
@@ -21,6 +26,9 @@ import {
 import { Classroom3D, type TeacherExpression } from './Classroom3D.tsx';
 import { VisualDemoPanel } from './VisualDemoPanel.tsx';
 import { ScratchpadCanvas } from './ScratchpadCanvas.tsx';
+
+const VOICE_PREF_KEY = 'mathbuddy_voice_model_id';
+const ML_VOICE_PREF_KEY = 'mathbuddy_ml_voice_enabled';
 
 interface ClassroomViewProps {
   chapters: TextbookChapter[];
@@ -68,7 +76,25 @@ export function ClassroomView({
   const [showMalayalam, setShowMalayalam] = useState(false);
   const [expression, setExpression] = useState<TeacherExpression>('welcoming');
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [loadingVoice, setLoadingVoice] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [voiceNote, setVoiceNote] = useState('');
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(VOICE_PREF_KEY);
+      if (saved && VOICE_MODEL_OPTIONS.some((v) => v.id === saved)) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return resolveVoiceModel(aiConfig?.voiceName).id;
+  });
+  const [malayalamVoiceover, setMalayalamVoiceover] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ML_VOICE_PREF_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [listening, setListening] = useState(false);
   const [micNote, setMicNote] = useState('');
   const [blackboardLines, setBlackboardLines] = useState<string[]>([
@@ -78,6 +104,79 @@ export function ClassroomView({
   ]);
   const [activeTab, setActiveTab] = useState<'visual' | 'scratchpad'>('visual');
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
+
+  // Real-time audio playback & AnalyserNode lip-sync refs
+  const speechLevelRef = useRef<number>(0);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const rafMeterRef = useRef<number>(0);
+  const speakTokenRef = useRef<number>(0);
+
+  // Sync default voice model if user has no local override yet
+  useEffect(() => {
+    try {
+      if (!localStorage.getItem(VOICE_PREF_KEY) && aiConfig?.voiceName) {
+        setSelectedVoiceId(resolveVoiceModel(aiConfig.voiceName).id);
+      }
+    } catch {
+      if (aiConfig?.voiceName) {
+        setSelectedVoiceId(resolveVoiceModel(aiConfig.voiceName).id);
+      }
+    }
+  }, [aiConfig?.voiceName]);
+
+  const handleVoiceChange = (nextId: string) => {
+    setSelectedVoiceId(nextId);
+    setVoiceNote('');
+    try {
+      localStorage.setItem(VOICE_PREF_KEY, nextId);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleToggleMalayalamVoiceover = () => {
+    setMalayalamVoiceover((prev) => {
+      const next = !prev;
+      if (next) setShowMalayalam(true);
+      try {
+        localStorage.setItem(ML_VOICE_PREF_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const stopSpeaking = () => {
+    speakTokenRef.current += 1;
+    cancelAnimationFrame(rafMeterRef.current);
+    speechLevelRef.current = 0;
+    if (activeSourceRef.current) {
+      try {
+        activeSourceRef.current.stop();
+        activeSourceRef.current.disconnect();
+      } catch {
+        // already stopped
+      }
+      activeSourceRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setIsSpeaking(false);
+    setLoadingVoice(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopSpeaking();
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const p = progress.find((item) => item.chapterId === activeChapter.id);
@@ -124,24 +223,195 @@ export function ClassroomView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChapter.id]);
 
-  const speakText = (text: string, lang: 'en-IN' | 'ml-IN' = 'en-IN') => {
-    if (!voiceEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text.replace(/\n+/g, ' '));
-    utter.lang = lang;
-    utter.rate = 0.94;
-    utter.pitch = 1.04;
-    utter.onstart = () => setIsSpeaking(true);
-    utter.onend = () => setIsSpeaking(false);
-    utter.onerror = () => setIsSpeaking(false);
-    window.speechSynthesis.speak(utter);
+  const speakWithBrowserFallback = (
+    text: string,
+    lang: 'en-IN' | 'ml-IN',
+    token: number,
+  ): Promise<void> =>
+    new Promise((resolve) => {
+      if (typeof window === 'undefined' || !('speechSynthesis' in window) || speakTokenRef.current !== token) {
+        resolve();
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const voiceModel = resolveVoiceModel(selectedVoiceId);
+      const utter = new SpeechSynthesisUtterance(text.replace(/\n+/g, ' '));
+      utter.lang = lang;
+      utter.rate = voiceModel.rateHint;
+      utter.pitch = voiceModel.pitchHint;
+
+      const voices = window.speechSynthesis.getVoices();
+      const femaleHint = /female|woman|heera|neerja|veena|lekha|priya|aditi|raveena|samantha|aria|jenny|zira/i;
+      const langPrefix = lang.split('-')[0] ?? 'en';
+      const preferred =
+        voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase() && femaleHint.test(v.name)) ||
+        voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase()) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix) && femaleHint.test(v.name)) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
+      if (preferred) utter.voice = preferred;
+
+      utter.onstart = () => {
+        if (speakTokenRef.current === token) setIsSpeaking(true);
+      };
+      utter.onend = () => {
+        if (speakTokenRef.current === token) setIsSpeaking(false);
+        resolve();
+      };
+      utter.onerror = () => {
+        if (speakTokenRef.current === token) setIsSpeaking(false);
+        resolve();
+      };
+      window.speechSynthesis.speak(utter);
+    });
+
+  const playWavWithLipSync = async (
+    base64: string,
+    token: number,
+  ): Promise<void> => {
+    const AudioContextCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!audioCtxRef.current) {
+      audioCtxRef.current = new AudioContextCtor();
+    }
+    const ctx = audioCtxRef.current;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+
+    const binary = window.atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+
+    const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+    if (speakTokenRef.current !== token) return;
+
+    const source = ctx.createBufferSource();
+    source.buffer = audioBuffer;
+
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.65;
+    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+    source.connect(analyser);
+    analyser.connect(ctx.destination);
+    activeSourceRef.current = source;
+
+    setIsSpeaking(true);
+
+    const updateMeter = () => {
+      if (speakTokenRef.current !== token) {
+        speechLevelRef.current = 0;
+        return;
+      }
+      analyser.getByteTimeDomainData(dataArray);
+      let sumSq = 0;
+      for (let i = 0; i < dataArray.length; i++) {
+        const norm = (dataArray[i]! - 128) / 128;
+        sumSq += norm * norm;
+      }
+      const rms = Math.sqrt(sumSq / dataArray.length);
+      speechLevelRef.current = Math.min(1, rms * 3.8);
+      rafMeterRef.current = requestAnimationFrame(updateMeter);
+    };
+    updateMeter();
+
+    await new Promise<void>((resolve) => {
+      source.onended = () => {
+        cancelAnimationFrame(rafMeterRef.current);
+        speechLevelRef.current = 0;
+        if (activeSourceRef.current === source) activeSourceRef.current = null;
+        if (speakTokenRef.current === token) setIsSpeaking(false);
+        resolve();
+      };
+      source.start(0);
+    });
   };
 
-  const stopSpeaking = () => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+  const speakOnce = async (
+    text: string,
+    lang: 'en-IN' | 'ml-IN',
+    token: number,
+  ): Promise<void> => {
+    const cleaned = text.trim();
+    if (!cleaned || speakTokenRef.current !== token) return;
+    const model = resolveVoiceModel(selectedVoiceId);
+
+    if (model.engine === 'browser') {
+      await speakWithBrowserFallback(cleaned, lang, token);
+      return;
     }
-    setIsSpeaking(false);
+
+    setLoadingVoice(true);
+    setVoiceNote('');
+    try {
+      const res = await authFetch('/api/tts/speak', {
+        method: 'POST',
+        body: JSON.stringify({
+          text: cleaned,
+          language: lang,
+          voiceId: model.id,
+        }),
+      });
+      if (speakTokenRef.current !== token) return;
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Cloud voice unavailable.');
+      }
+      if (data.fallback === 'browser' || !data.audioBase64) {
+        setLoadingVoice(false);
+        await speakWithBrowserFallback(cleaned, lang, token);
+        return;
+      }
+
+      setLoadingVoice(false);
+      await playWavWithLipSync(String(data.audioBase64), token);
+    } catch (err) {
+      setLoadingVoice(false);
+      if (speakTokenRef.current !== token) return;
+      const reason = err instanceof Error ? err.message : 'Using device voice.';
+      setVoiceNote(`${reason} Switched to browser voice.`);
+      await speakWithBrowserFallback(cleaned, lang, token);
+    }
+  };
+
+  const speakText = async (
+    text: string,
+    lang: 'en-IN' | 'ml-IN' = 'en-IN',
+    optionalMalayalamText?: string,
+    bypassMute = false,
+  ) => {
+    if (!voiceEnabled && !bypassMute) return;
+    stopSpeaking();
+    const token = speakTokenRef.current;
+
+    await speakOnce(text, lang, token);
+
+    if (
+      lang === 'en-IN' &&
+      malayalamAllowed &&
+      malayalamVoiceover &&
+      optionalMalayalamText?.trim() &&
+      speakTokenRef.current === token
+    ) {
+      await speakOnce(optionalMalayalamText, 'ml-IN', token);
+    }
+  };
+
+  const handlePreviewVoice = () => {
+    const sample =
+      malayalamVoiceover && malayalamAllowed
+        ? `Hello ${studentName}! I am ${teacherName}. Let's enjoy learning maths together step by step.`
+        : `Hello ${studentName}! I am ${teacherName}, your maths teacher. Let's solve today's lesson together step by step.`;
+    const mlSample =
+      malayalamVoiceover && malayalamAllowed
+        ? `നമസ്കാരം ${studentName}! നമുക്ക് കണക്ക് വളരെ എളുപ്പത്തിൽ ഒരുമിച്ച് പഠിക്കാം.`
+        : undefined;
+    void speakText(sample, 'en-IN', mlSample, true);
   };
 
   const handleSend = async (customText?: string, forceMalayalam = false) => {
@@ -190,7 +460,7 @@ export function ClassroomView({
       }
       if (data.replyMl) setShowMalayalam(true);
       setExpression((data.expression as TeacherExpression) || 'pointing');
-      speakText(data.replyEn, 'en-IN');
+      speakText(data.replyEn, 'en-IN', data.replyMl);
       onProgressUpdated();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
@@ -354,6 +624,7 @@ export function ClassroomView({
             isSpeaking={isSpeaking}
             visualMode={activeChapter.visualMode}
             reducedMotion={reducedMotion}
+            speechLevelRef={speechLevelRef}
           />
 
           <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 w-fit">
@@ -438,6 +709,72 @@ export function ClassroomView({
             </div>
           </div>
 
+          {/* Voice model selector & optional Malayalam voiceover controls */}
+          <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="voice-model-select" className="text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                Voice
+              </label>
+              <select
+                id="voice-model-select"
+                value={selectedVoiceId}
+                onChange={(e) => handleVoiceChange(e.target.value)}
+                aria-label="Choose teacher voice model"
+                className="flex-1 min-w-[140px] px-2.5 py-1 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A] text-slate-800 dark:text-slate-100"
+              >
+                {VOICE_MODEL_OPTIONS.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+              {isSpeaking || loadingVoice ? (
+                <button
+                  type="button"
+                  onClick={stopSpeaking}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 whitespace-nowrap"
+                >
+                  <Square className="w-3 h-3" />
+                  Stop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handlePreviewVoice}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#151E29] text-slate-700 dark:text-slate-200 hover:border-teal-600 whitespace-nowrap"
+                >
+                  <Volume2 className="w-3 h-3" />
+                  Test
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {malayalamAllowed ? (
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={malayalamVoiceover}
+                    onChange={handleToggleMalayalamVoiceover}
+                    className="rounded border-slate-300 accent-teal-700"
+                  />
+                  Optional Malayalam voiceover (auto-read after English)
+                </label>
+              ) : (
+                <span className="text-[11px] text-slate-400">English voiceover active</span>
+              )}
+              {(loadingVoice || isSpeaking) && (
+                <span className="text-[11px] text-teal-700 dark:text-teal-300">
+                  {loadingVoice ? 'Preparing voice...' : 'Speaking'}
+                </span>
+              )}
+            </div>
+            {voiceNote && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-snug">
+                {voiceNote}
+              </p>
+            )}
+          </div>
+
           {/* Messages */}
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
             {messages.map((m, idx) => (
@@ -455,17 +792,17 @@ export function ClassroomView({
                       {m.messageMl}
                       <button
                         type="button"
-                        onClick={() => speakText(m.messageMl, 'ml-IN')}
+                        onClick={() => void speakText(m.messageMl, 'ml-IN', undefined, true)}
                         className="ml-2 underline text-[11px]"
                       >
-                        Listen
+                        Listen in Malayalam
                       </button>
                     </div>
                   )}
                   {m.role === 'assistant' && (
                     <button
                       type="button"
-                      onClick={() => speakText(m.messageEn, 'en-IN')}
+                      onClick={() => void speakText(m.messageEn, 'en-IN', m.messageMl, true)}
                       className="mt-2 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-teal-700"
                     >
                       <Volume2 className="w-3 h-3" />

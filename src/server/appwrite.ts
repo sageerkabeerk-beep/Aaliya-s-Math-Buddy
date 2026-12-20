@@ -144,7 +144,7 @@ export const DEFAULT_AI_CONFIG: AiConfig = {
   configKey: 'default',
   teacherName: 'Meera Teacher',
   avatarStyle: 'classic_teal',
-  voiceName: 'en-IN',
+  voiceName: 'lite:Kore',
   personality:
     'Warm, patient, encouraging primary-school mathematics teacher who teaches step by step and never just hands out the final answer.',
   englishRatioPct: 92,
@@ -389,7 +389,7 @@ export async function getActiveAiConfig(): Promise<AiConfig> {
       configKey: 'default',
       teacherName: String(doc['teacherName'] ?? DEFAULT_AI_CONFIG.teacherName),
       avatarStyle: (doc['avatarStyle'] as AiConfig['avatarStyle']) ?? 'classic_teal',
-      voiceName: String(doc['voiceName'] ?? 'en-IN'),
+      voiceName: String(doc['voiceName'] ?? DEFAULT_AI_CONFIG.voiceName),
       personality: String(doc['personality'] ?? DEFAULT_AI_CONFIG.personality),
       englishRatioPct: Number(doc['englishRatioPct'] ?? 92),
       malayalamAssistEnabled: Boolean(doc['malayalamAssistEnabled'] ?? true),

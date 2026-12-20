@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Download } from 'lucide-react';
 import { authFetch, changeMyPassword } from '../lib/appwrite.ts';
+import { resolveVoiceModel, VOICE_MODEL_OPTIONS } from '../lib/voice-models.ts';
 import type {
   AiConfig,
   AppSettings,
@@ -38,7 +39,7 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
     configKey: 'default',
     teacherName: 'Meera Teacher',
     avatarStyle: 'classic_teal',
-    voiceName: 'en-IN',
+    voiceName: 'lite:Kore',
     personality: 'Warm, patient, encouraging primary-school mathematics teacher who teaches step by step.',
     englishRatioPct: 92,
     malayalamAssistEnabled: true,
@@ -465,6 +466,23 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
                 <option value="academic_slate">Academic Slate</option>
               </select>
             </div>
+          </div>
+          <div>
+            <label htmlFor="admin-voice-model" className="block text-xs text-slate-500 mb-1">
+              Default Teacher Voice Model
+            </label>
+            <select
+              id="admin-voice-model"
+              value={resolveVoiceModel(aiForm.voiceName).id}
+              onChange={(e) => setAiForm((p) => ({ ...p, voiceName: e.target.value }))}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+            >
+              {VOICE_MODEL_OPTIONS.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.label} — {v.description}
+                </option>
+              ))}
+            </select>
           </div>
           <div>
             <label className="block text-xs text-slate-500 mb-1">
