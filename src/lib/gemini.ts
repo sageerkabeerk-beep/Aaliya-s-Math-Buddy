@@ -35,6 +35,11 @@ export function getGeminiAudioClient(): GoogleGenAI {
 
 export const TUTOR_MODEL = 'gemini-helium';
 
+// gemini-helium defaults to thinking_level "high", which adds several seconds per turn.
+// "minimal" delivers instant Gemini-like replies for classroom chat; "low" keeps quizzes accurate and fast.
+export const FAST_THINKING_CONFIG = { thinking_level: 'minimal' as const };
+export const LOW_THINKING_CONFIG = { thinking_level: 'low' as const };
+
 export function formatGeminiError(error: unknown): { status: number; message: string } {
   const raw = error instanceof Error ? error.message : 'Unable to reach the AI teacher service.';
   if (/API_KEY_INVALID|PERMISSION_DENIED|not configured/i.test(raw)) {

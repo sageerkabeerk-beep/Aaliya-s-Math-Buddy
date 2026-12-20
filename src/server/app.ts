@@ -29,9 +29,11 @@ import {
   type AuthRequest,
 } from './appwrite-auth.ts';
 import {
+  FAST_THINKING_CONFIG,
   formatGeminiError,
   getGeminiAudioClient,
   getGeminiClient,
+  LOW_THINKING_CONFIG,
   TUTOR_MODEL,
 } from '../lib/gemini.ts';
 import { cleanTextForSpeech, resolveVoiceModel } from '../lib/voice-models.ts';
@@ -552,6 +554,263 @@ const tutorChatSchema = z.object({
   lessonStep: z.number().int().min(1).max(10).optional(),
 });
 
+const studentNameCache = new Map<string, { name: string; expiresAt: number }>();
+
+async function getStudentNameCached(studentId: string): Promise<string> {
+  const cached = studentNameCache.get(studentId);
+  if (cached && cached.expiresAt > Date.now()) return cached.name;
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const pDoc = (await tablesDB.getRow(
+      databaseId,
+      COLLECTIONS.studentProfiles,
+      studentId,
+    )) as unknown as Record<string, unknown>;
+    const name = String(pDoc['fullName'] ?? 'Aaliya');
+    studentNameCache.set(studentId, { name, expiresAt: Date.now() + 5 * 60_000 });
+    return name;
+  } catch {
+    return 'Aaliya';
+  }
+}
+
+async function prepareTutorContext(params: {
+  studentId: string;
+  chapterId: string;
+  message: string;
+  requestMalayalam: boolean;
+  lessonStep: number;
+}) {
+  const { tablesDB, databaseId } = getAdminAppwrite();
+  const [chapter, aiConfig, studentName, historyRes] = await Promise.all([
+    resolveChapterById(params.chapterId),
+    getActiveAiConfig(),
+    getStudentNameCached(params.studentId),
+    tablesDB
+      .listRows(databaseId, COLLECTIONS.chatMessages, [
+        Query.equal('studentId', params.studentId),
+        Query.equal('chapterId', params.chapterId),
+        Query.orderDesc('$createdAt'),
+        Query.limit(6),
+      ])
+      .catch(() => ({ rows: [] })),
+  ]);
+  if (!chapter) return null;
+
+  const teacherName = aiConfig.teacherName;
+  const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 maths teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
+Textbook: Revised Mathematics Made Easy – Class 5. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
+Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
+Teach simply step-by-step using Indian examples (₹). Keep replies crisp (2–4 short sentences + 2–3 short blackboard steps).
+Malayalam: ${aiConfig.malayalamAssistEnabled ? (params.requestMalayalam ? 'Include a helpful Malayalam line in replyMl.' : 'Leave replyMl empty unless student seems confused.') : 'Leave replyMl empty.'}`;
+
+  const transcript = [...historyRes.rows]
+    .reverse()
+    .map((m) => {
+      const d = m as unknown as Record<string, unknown>;
+      return `${d['role'] === 'user' ? studentName : teacherName}: ${d['messageEn']}`;
+    })
+    .join('\n');
+
+  const input = transcript
+    ? `Recent:\n${transcript}\n\n${studentName}: ${params.message}`
+    : `${studentName}: ${params.message}`;
+
+  return { chapter, aiConfig, studentName, teacherName, systemInstruction, input };
+}
+
+async function persistTutorTurn(params: {
+  studentId: string;
+  chapterId: string;
+  chapterTitle: string;
+  visualMode: string;
+  teacherName: string;
+  userMessage: string;
+  requestMalayalam: boolean;
+  replyData: {
+    replyEn: string;
+    replyMl?: string;
+    blackboardSteps?: string[];
+    followUpQuestion?: string;
+  };
+}) {
+  const { tablesDB, databaseId } = getAdminAppwrite();
+  const now = new Date().toISOString();
+  const assistantText = params.replyData.followUpQuestion
+    ? `${params.replyData.replyEn}\n\n${params.replyData.followUpQuestion}`
+    : params.replyData.replyEn;
+  await Promise.allSettled([
+    tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
+      studentId: params.studentId,
+      chapterId: params.chapterId,
+      role: 'user',
+      messageEn: params.userMessage,
+      messageMl: '',
+      blackboardSteps: '[]',
+      visualMode: params.visualMode,
+      createdAt: now,
+    }),
+    tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
+      studentId: params.studentId,
+      chapterId: params.chapterId,
+      role: 'assistant',
+      messageEn: assistantText,
+      messageMl: params.replyData.replyMl ?? '',
+      blackboardSteps: JSON.stringify(params.replyData.blackboardSteps ?? []),
+      visualMode: params.visualMode,
+      createdAt: new Date().toISOString(),
+    }),
+    tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
+      studentId: params.studentId,
+      chapterId: params.chapterId,
+      activityType: 'chat_turn',
+      summary: `Asked ${params.teacherName} about ${params.chapterTitle}`,
+      durationMinutes: 1,
+      metadata: JSON.stringify({ requestMalayalam: params.requestMalayalam }),
+      createdAt: new Date().toISOString(),
+    }),
+  ]);
+}
+
+// Live token-by-token SSE streaming endpoint (Gemini AI speed)
+const META_MARKER = '<<<META>>>';
+
+app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = tutorChatSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please type or speak a question for your teacher.' });
+    return;
+  }
+  const studentId = req.studentProfileId;
+  if (!studentId) {
+    res.status(400).json({ error: 'No student profile linked to this account.' });
+    return;
+  }
+
+  const { chapterId, message, requestMalayalam = false, lessonStep = 1 } = parsed.data;
+
+  try {
+    const ctx = await prepareTutorContext({
+      studentId,
+      chapterId,
+      message,
+      requestMalayalam,
+      lessonStep,
+    });
+    if (!ctx) {
+      res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEvent = (event: string, data: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const streamSystem = `${ctx.systemInstruction}
+Output format:
+First write your natural, friendly English teaching reply directly (do NOT wrap it in JSON).
+Then, on a new line at the very end, output ${META_MARKER} followed immediately by compact JSON:
+{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"explaining","followUpQuestion":""}
+Allowed expression values: welcoming, explaining, pointing, encouraging, celebrating.`;
+
+    const ai = getGeminiClient();
+    const stream = await ai.interactions.create({
+      model: TUTOR_MODEL,
+      system_instruction: streamSystem,
+      input: ctx.input,
+      generation_config: FAST_THINKING_CONFIG,
+      stream: true,
+      store: false,
+    });
+
+    let fullText = '';
+    let sentLength = 0;
+    let foundMeta = false;
+
+    for await (const event of stream) {
+      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+        fullText += event.delta.text;
+        if (!foundMeta) {
+          const markerIdx = fullText.indexOf(META_MARKER);
+          if (markerIdx !== -1) {
+            foundMeta = true;
+            const tail = fullText.slice(sentLength, markerIdx);
+            if (tail) {
+              sendEvent('token', { text: tail });
+              sentLength = markerIdx;
+            }
+          } else {
+            // Hold back a few chars so a split "<<<META>>>" marker never flashes to the user
+            const safeEnd = Math.max(sentLength, fullText.length - META_MARKER.length);
+            if (safeEnd > sentLength) {
+              sendEvent('token', { text: fullText.slice(sentLength, safeEnd) });
+              sentLength = safeEnd;
+            }
+          }
+        }
+      }
+    }
+
+    const markerIdx = fullText.indexOf(META_MARKER);
+    const replyEn = (markerIdx !== -1 ? fullText.slice(0, markerIdx) : fullText).trim();
+    const metaRaw = markerIdx !== -1 ? fullText.slice(markerIdx + META_MARKER.length).trim() : '{}';
+
+    if (!foundMeta && fullText.length > sentLength) {
+      const remaining = fullText.slice(sentLength);
+      if (remaining) sendEvent('token', { text: remaining });
+    }
+
+    const meta = safeJsonParse<{
+      blackboardSteps?: string[];
+      replyMl?: string;
+      expression?: string;
+      followUpQuestion?: string;
+    }>(metaRaw.replace(/^```json\s*|\s*```$/g, ''), {});
+
+    const replyData = {
+      replyEn: replyEn || `Great question, ${ctx.studentName}! Let's look at it step by step.`,
+      replyMl: meta.replyMl ?? '',
+      blackboardSteps:
+        Array.isArray(meta.blackboardSteps) && meta.blackboardSteps.length > 0
+          ? meta.blackboardSteps
+          : [`Ch. ${ctx.chapter.chapterNumber}: ${ctx.chapter.title}`, 'Work step by step!'],
+      visualHint: '',
+      followUpQuestion: meta.followUpQuestion ?? '',
+      expression: meta.expression || 'pointing',
+    };
+
+    sendEvent('done', replyData);
+    res.end();
+
+    // Persist in parallel after closing stream (no added latency for the student)
+    void persistTutorTurn({
+      studentId,
+      chapterId: ctx.chapter.id,
+      chapterTitle: ctx.chapter.title,
+      visualMode: ctx.chapter.visualMode,
+      teacherName: ctx.teacherName,
+      userMessage: message,
+      requestMalayalam,
+      replyData,
+    }).catch((err) => console.warn('[Tutor stream persist]', err));
+  } catch (error) {
+    console.error('Gemini stream error:', error);
+    const formatted = formatGeminiError(error);
+    if (!res.headersSent) {
+      res.status(formatted.status).json({ error: formatted.message });
+    } else {
+      res.write(`event: error\ndata: ${JSON.stringify({ error: formatted.message })}\n\n`);
+      res.end();
+    }
+  }
+});
+
 app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response) => {
   const parsed = tutorChatSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -565,57 +824,25 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
   }
 
   try {
-    const { tablesDB, databaseId } = getAdminAppwrite();
     const { chapterId, message, requestMalayalam = false, lessonStep = 1 } = parsed.data;
-    const chapter = await resolveChapterById(chapterId);
-    if (!chapter) {
+    const ctx = await prepareTutorContext({
+      studentId,
+      chapterId,
+      message,
+      requestMalayalam,
+      lessonStep,
+    });
+    if (!ctx) {
       res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
       return;
     }
-    const resolvedChapterId = chapter.id;
-    const [aiConfig, pDoc, historyRes] = await Promise.all([
-      getActiveAiConfig(),
-      tablesDB.getRow(databaseId, COLLECTIONS.studentProfiles, studentId),
-      tablesDB.listRows(databaseId, COLLECTIONS.chatMessages, [
-        Query.equal('studentId', studentId),
-        Query.equal('chapterId', resolvedChapterId),
-        Query.orderDesc('$createdAt'),
-        Query.limit(8),
-      ]),
-    ]);
-
-    const studentName = String((pDoc as unknown as Record<string, unknown>)['fullName'] ?? 'Aaliya');
-    const teacherName = aiConfig.teacherName;
-
-    const systemInstruction = `You are ${teacherName}, an experienced, patient Grade 5 mathematics teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
-Personality: ${aiConfig.personality}
-${aiConfig.systemPromptAddon}
-Textbook Reference: Revised Mathematics Made Easy – Class 5 by Renu Punhani (Creative Kids Edu Solutions Pvt. Ltd.).
-Current Chapter: Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}).
-Summary: ${chapter.summary}
-Current Lesson Step: ${lessonStep}/10.
-Rules:
-1. Never just give the final answer without teaching step-by-step.
-2. English-first (${aiConfig.englishRatioPct}%).
-3. Malayalam: ${aiConfig.malayalamAssistEnabled ? `Fill replyMl ONLY when requested (${requestMalayalam ? 'REQUESTED' : 'auto-check'}) or student is confused.` : 'Disabled; keep replyMl empty.'}
-4. Use familiar Indian daily life contexts and INR (₹).
-5. Return valid JSON matching the schema.`;
-
-    const transcript = [...historyRes.rows]
-      .reverse()
-      .map((m) => {
-        const d = m as unknown as Record<string, unknown>;
-        return `${d['role'] === 'user' ? studentName : teacherName}: ${d['messageEn']}`;
-      })
-      .join('\n');
 
     const ai = getGeminiClient();
     const interaction = await ai.interactions.create({
       model: TUTOR_MODEL,
-      system_instruction: systemInstruction,
-      input: transcript
-        ? `Recent conversation:\n${transcript}\n\n${studentName}: ${message}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`
-        : `${studentName}: ${message}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`,
+      system_instruction: `${ctx.systemInstruction}\nReturn valid JSON matching the schema.`,
+      input: `${ctx.input}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`,
+      generation_config: FAST_THINKING_CONFIG,
       store: false,
       response_format: {
         type: 'text',
@@ -640,48 +867,25 @@ Rules:
 
     const rawText = interaction.output_text?.trim() ?? '{}';
     const replyData = safeJsonParse(rawText, {
-      replyEn: rawText || `Great question, ${studentName}! Let's work through it on the blackboard.`,
+      replyEn: rawText || `Great question, ${ctx.studentName}! Let's work through it on the blackboard.`,
       replyMl: '',
-      blackboardSteps: [`Ch. ${chapter.chapterNumber}: ${chapter.title}`, 'Read carefully step by step.'],
+      blackboardSteps: [`Ch. ${ctx.chapter.chapterNumber}: ${ctx.chapter.title}`, 'Read carefully step by step.'],
       visualHint: 'Check the interactive model next to the blackboard.',
       followUpQuestion: 'What step would you like to try first?',
       expression: 'explaining',
     });
 
-    const now = new Date().toISOString();
-    await tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
-      studentId,
-      chapterId: resolvedChapterId,
-      role: 'user',
-      messageEn: message,
-      messageMl: '',
-      blackboardSteps: '[]',
-      visualMode: chapter.visualMode,
-      createdAt: now,
-    });
-    await tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
-      studentId,
-      chapterId: resolvedChapterId,
-      role: 'assistant',
-      messageEn: replyData.followUpQuestion
-        ? `${replyData.replyEn}\n\n${replyData.followUpQuestion}`
-        : replyData.replyEn,
-      messageMl: replyData.replyMl ?? '',
-      blackboardSteps: JSON.stringify(replyData.blackboardSteps ?? []),
-      visualMode: chapter.visualMode,
-      createdAt: new Date().toISOString(),
-    });
-    await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
-      studentId,
-      chapterId: resolvedChapterId,
-      activityType: 'chat_turn',
-      summary: `Asked ${teacherName} about ${chapter.title}`,
-      durationMinutes: 1,
-      metadata: JSON.stringify({ requestMalayalam }),
-      createdAt: new Date().toISOString(),
-    });
-
     res.json(replyData);
+    void persistTutorTurn({
+      studentId,
+      chapterId: ctx.chapter.id,
+      chapterTitle: ctx.chapter.title,
+      visualMode: ctx.chapter.visualMode,
+      teacherName: ctx.teacherName,
+      userMessage: message,
+      requestMalayalam,
+      replyData,
+    }).catch((err) => console.warn('[Tutor persist]', err));
   } catch (error) {
     console.error('Gemini tutor error:', error);
     const formatted = formatGeminiError(error);
@@ -859,6 +1063,7 @@ app.post('/api/questions/generate', requireAuth, async (req: AuthRequest, res: R
       system_instruction:
         'Generate accurate Grade 5 math multiple-choice questions using Indian daily-life contexts (INR ₹, kg, km, L). Verify every calculation carefully.',
       input: `Generate exactly ${count} multiple-choice Grade 5 math questions for Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) at difficulty ${diffLabel}.`,
+      generation_config: LOW_THINKING_CONFIG,
       store: false,
       response_format: {
         type: 'text',
@@ -1155,6 +1360,7 @@ app.post(
           const blockType = file.mimetype === 'application/pdf' ? 'document' : 'image';
           const interaction = await ai.interactions.create({
             model: TUTOR_MODEL,
+            generation_config: LOW_THINKING_CONFIG,
             store: false,
             system_instruction:
               'Extract real Grade 5 math chapter info from the uploaded textbook file. Never invent missing text. Report blurry or unreadable pages in unreadablePages.',
@@ -1287,6 +1493,7 @@ app.post(
           const blockType = storedFile.mimeType === 'application/pdf' ? 'document' : 'image';
           const interaction = await ai.interactions.create({
             model: TUTOR_MODEL,
+            generation_config: LOW_THINKING_CONFIG,
             store: false,
             system_instruction:
               'Extract real Grade 5 math chapter info from the uploaded textbook file. Never invent missing text. Report blurry or unreadable pages in unreadablePages.',

@@ -428,10 +428,49 @@ export function ClassroomView({
       messageMl: '',
       blackboardSteps: [],
     };
-    setMessages((prev) => [...prev, userTurn]);
+    const streamId = `stream-${Date.now()}`;
+    const placeholderTurn: ChatMessageRow = {
+      id: streamId,
+      role: 'assistant',
+      messageEn: '',
+      messageMl: '',
+      blackboardSteps: [],
+    };
+    setMessages((prev) => [...prev, userTurn, placeholderTurn]);
+
+    const applyFinalReply = (data: {
+      replyEn?: string;
+      replyMl?: string;
+      blackboardSteps?: string[];
+      followUpQuestion?: string;
+      expression?: string;
+    }) => {
+      const replyEn = data.replyEn ?? '';
+      const fullReply = data.followUpQuestion ? `${replyEn}\n\n${data.followUpQuestion}` : replyEn;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamId
+            ? {
+                ...m,
+                messageEn: fullReply,
+                messageMl: data.replyMl ?? '',
+                blackboardSteps: Array.isArray(data.blackboardSteps) ? data.blackboardSteps : [],
+              }
+            : m,
+        ),
+      );
+      if (Array.isArray(data.blackboardSteps) && data.blackboardSteps.length > 0) {
+        setBlackboardLines(data.blackboardSteps);
+      }
+      if (data.replyMl) setShowMalayalam(true);
+      setExpression((data.expression as TeacherExpression) || 'pointing');
+      if (replyEn) {
+        void speakText(replyEn, 'en-IN', data.replyMl);
+      }
+    };
 
     try {
-      const res = await authFetch('/api/tutor/chat', {
+      const res = await authFetch('/api/tutor/chat/stream', {
         method: 'POST',
         body: JSON.stringify({
           chapterId: activeChapter.id,
@@ -440,29 +479,71 @@ export function ClassroomView({
           lessonStep: activeStep,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not reach your teacher right now.');
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
+        // Fallback to standard JSON endpoint if stream endpoint isn't available
+        const fallbackRes = await authFetch('/api/tutor/chat', {
+          method: 'POST',
+          body: JSON.stringify({
+            chapterId: activeChapter.id,
+            message: text,
+            requestMalayalam: forceMalayalam,
+            lessonStep: activeStep,
+          }),
+        });
+        const data = await fallbackRes.json();
+        if (!fallbackRes.ok) {
+          throw new Error(data.error || 'Could not reach your teacher right now.');
+        }
+        applyFinalReply(data);
+        return;
       }
 
-      const fullReply = data.followUpQuestion
-        ? `${data.replyEn}\n\n${data.followUpQuestion}`
-        : data.replyEn;
-      const assistantTurn: ChatMessageRow = {
-        role: 'assistant',
-        messageEn: fullReply,
-        messageMl: data.replyMl ?? '',
-        blackboardSteps: data.blackboardSteps ?? [],
-      };
-      setMessages((prev) => [...prev, assistantTurn]);
-      if (Array.isArray(data.blackboardSteps) && data.blackboardSteps.length > 0) {
-        setBlackboardLines(data.blackboardSteps);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let streamedText = '';
+      let receivedDone = false;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() ?? '';
+
+        for (const frame of frames) {
+          const lines = frame.split('\n');
+          let eventName = 'message';
+          let dataLine = '';
+          for (const line of lines) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+          }
+          if (!dataLine) continue;
+          const payload = JSON.parse(dataLine);
+          if (eventName === 'token' && typeof payload.text === 'string') {
+            streamedText += payload.text;
+            const snapshot = streamedText;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === streamId ? { ...m, messageEn: snapshot } : m)),
+            );
+          } else if (eventName === 'done') {
+            receivedDone = true;
+            applyFinalReply(payload);
+          } else if (eventName === 'error') {
+            throw new Error(payload.error || 'Stream interrupted.');
+          }
+        }
       }
-      if (data.replyMl) setShowMalayalam(true);
-      setExpression((data.expression as TeacherExpression) || 'pointing');
-      speakText(data.replyEn, 'en-IN', data.replyMl);
-      onProgressUpdated();
+
+      if (!receivedDone && streamedText.trim()) {
+        applyFinalReply({ replyEn: streamedText.trim() });
+      }
     } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== streamId || m.messageEn.length > 0));
       setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
       setExpression('encouraging');
     } finally {

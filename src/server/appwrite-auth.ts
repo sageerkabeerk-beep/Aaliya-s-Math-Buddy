@@ -118,6 +118,17 @@ async function syncUserFromAppwrite(accountUser: {
   return { user, studentProfileId };
 }
 
+const AUTH_CACHE_TTL_MS = 60_000;
+const AUTH_CACHE_MAX = 200;
+const authCache = new Map<
+  string,
+  { user: AppUser; studentProfileId: string | null; expiresAt: number }
+>();
+
+export function invalidateAuthCache(): void {
+  authCache.clear();
+}
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
@@ -143,11 +154,35 @@ export const requireAuth = async (
     return;
   }
 
+  const cached = authCache.get(jwt);
+  if (cached && cached.expiresAt > Date.now()) {
+    if (cached.user.status === 'suspended') {
+      res.status(403).json({
+        error: 'This account has been suspended. Please contact the Super Admin.',
+      });
+      return;
+    }
+    req.appUser = cached.user;
+    req.studentProfileId = cached.studentProfileId;
+    next();
+    return;
+  }
+
   try {
     const userClient = createUserAppwriteClient(jwt);
     const account = new Account(userClient);
     const verified = await account.get();
     const { user, studentProfileId } = await syncUserFromAppwrite(verified);
+
+    if (authCache.size >= AUTH_CACHE_MAX) {
+      const oldestKey = authCache.keys().next().value;
+      if (oldestKey) authCache.delete(oldestKey);
+    }
+    authCache.set(jwt, {
+      user,
+      studentProfileId,
+      expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+    });
 
     if (user.status === 'suspended') {
       res.status(403).json({
@@ -160,6 +195,7 @@ export const requireAuth = async (
     req.studentProfileId = studentProfileId;
     next();
   } catch (error) {
+    authCache.delete(jwt);
     const setupIssue = recordAppwriteConfigIssue(error);
     if (setupIssue) {
       res.status(503).json({ error: setupIssue });

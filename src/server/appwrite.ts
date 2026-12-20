@@ -143,8 +143,23 @@ export function staticChaptersFallback() {
   }));
 }
 
+const CHAPTER_CACHE_TTL_MS = 5 * 60_000;
+const chapterCache = new Map<
+  string,
+  { value: ReturnType<typeof mapChapterDoc>; expiresAt: number }
+>();
+
+export function invalidateChapterCache(): void {
+  chapterCache.clear();
+}
+
 export async function resolveChapterById(chapterId: string) {
   const trimmed = chapterId.trim();
+  const cached = chapterCache.get(trimmed);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
   const chNumMatch = trimmed.match(/^ch-(\d+)$/i);
   const parsedNum = chNumMatch ? Number(chNumMatch[1]) : null;
   const fallbackList = staticChaptersFallback();
@@ -165,7 +180,9 @@ export async function resolveChapterById(chapterId: string) {
         COLLECTIONS.textbookChapters,
         trimmed,
       )) as unknown as Record<string, unknown>;
-      return mapChapterDoc(doc);
+      const mapped = mapChapterDoc(doc);
+      chapterCache.set(trimmed, { value: mapped, expiresAt: Date.now() + CHAPTER_CACHE_TTL_MS });
+      return mapped;
     } catch (getErr) {
       const code = (getErr as { code?: number })?.code;
       if (code !== 404) throw getErr;
@@ -175,8 +192,13 @@ export async function resolveChapterById(chapterId: string) {
           Query.limit(1),
         ]);
         if (byNum.rows[0]) {
-          return mapChapterDoc(byNum.rows[0] as unknown as Record<string, unknown>);
+          const mapped = mapChapterDoc(byNum.rows[0] as unknown as Record<string, unknown>);
+          chapterCache.set(trimmed, { value: mapped, expiresAt: Date.now() + CHAPTER_CACHE_TTL_MS });
+          return mapped;
         }
+      }
+      if (fallback) {
+        chapterCache.set(trimmed, { value: fallback, expiresAt: Date.now() + 60_000 });
       }
       return fallback ?? null;
     }
