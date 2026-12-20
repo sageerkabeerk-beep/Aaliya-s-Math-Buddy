@@ -3,15 +3,19 @@ import {
   CheckCircle2,
   ChevronRight,
   Globe,
+  ImagePlus,
   Mic,
   MicOff,
   Send,
   Square,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { authFetch } from '../lib/appwrite.ts';
 import {
+  cleanTextForSpeech,
+  pickPreferredBrowserVoice,
   resolveVoiceModel,
   VOICE_MODEL_OPTIONS,
 } from '../lib/voice-models.ts';
@@ -104,18 +108,30 @@ export function ClassroomView({
     ...(activeChapter.learningObjectives.slice(0, 2)),
   ]);
   const [activeTab, setActiveTab] = useState<'visual' | 'scratchpad'>('visual');
+  const [attachedPhoto, setAttachedPhoto] = useState<{
+    base64: string;
+    mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+    previewUrl: string;
+    name: string;
+  } | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   // Real-time audio playback & AnalyserNode lip-sync refs
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const speechLevelRef = useRef<number>(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const htmlAudioRef = useRef<HTMLAudioElement | null>(null);
   const rafMeterRef = useRef<number>(0);
   const speakTokenRef = useRef<number>(0);
   const streamAbortRef = useRef<AbortController | null>(null);
   const autoStartedChapterRef = useRef<string | null>(null);
+  const clientTtsCacheRef = useRef<Map<string, string>>(new Map());
+  const pendingSpeakRef = useRef<{ text: string; lang: 'en-IN' | 'ml-IN'; ml?: string } | null>(null);
   const voiceEnabledRef = useRef<boolean>(voiceEnabled);
   voiceEnabledRef.current = voiceEnabled;
+  const selectedVoiceIdRef = useRef<string>(selectedVoiceId);
+  selectedVoiceIdRef.current = selectedVoiceId;
 
   // Sync default voice model if user has no local override yet
   useEffect(() => {
@@ -166,6 +182,15 @@ export function ClassroomView({
       }
       activeSourceRef.current = null;
     }
+    if (htmlAudioRef.current) {
+      try {
+        htmlAudioRef.current.pause();
+        htmlAudioRef.current.src = '';
+      } catch {
+        // ignore
+      }
+      htmlAudioRef.current = null;
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -173,19 +198,59 @@ export function ClassroomView({
     setLoadingVoice(false);
   };
 
+  // Pre-load browser speech voices and unlock Web Audio on first user interaction
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+    }
+    const unlockAudio = (e: Event) => {
+      const AudioContextCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioContextCtor && !audioCtxRef.current) {
+        try {
+          audioCtxRef.current = new AudioContextCtor();
+        } catch {
+          // ignore
+        }
+      }
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('[data-audio-unlock], [aria-label="Toggle spoken voice"]')) {
+        return;
+      }
+      if (pendingSpeakRef.current && voiceEnabledRef.current) {
+        const queued = pendingSpeakRef.current;
+        pendingSpeakRef.current = null;
+        setAudioBlocked(false);
+        void speakText(queued.text, queued.lang, queued.ml, true);
+      }
+    };
+    window.addEventListener('pointerdown', unlockAudio, { passive: true });
+    window.addEventListener('keydown', unlockAudio, { passive: true });
     return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
       stopSpeaking();
       if (audioCtxRef.current) {
         audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     stopSpeaking();
     streamAbortRef.current?.abort();
+    // Auto-activate teacher voice whenever a class/chapter starts
+    setVoiceEnabled(true);
+    voiceEnabledRef.current = true;
+    setAudioBlocked(false);
+    pendingSpeakRef.current = null;
 
     const p = progress.find((item) => item.chapterId === activeChapter.id);
     const initialStep = p?.currentStep || 1;
@@ -260,130 +325,247 @@ export function ClassroomView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChapter.id]);
 
-  const speakWithBrowserFallback = (
+  const waitForBrowserVoices = (): Promise<SpeechSynthesisVoice[]> =>
+    new Promise((resolve) => {
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        resolve([]);
+        return;
+      }
+      const existing = window.speechSynthesis.getVoices();
+      if (existing.length > 0) {
+        resolve(existing);
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.speechSynthesis.removeEventListener?.('voiceschanged', done);
+        resolve(window.speechSynthesis.getVoices());
+      };
+      window.speechSynthesis.addEventListener?.('voiceschanged', done);
+      setTimeout(done, 450);
+    });
+
+  const speakWithBrowserFallback = async (
     text: string,
     lang: 'en-IN' | 'ml-IN',
     token: number,
-  ): Promise<void> =>
-    new Promise((resolve) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window) || speakTokenRef.current !== token) {
-        resolve();
-        return;
-      }
-      window.speechSynthesis.cancel();
-      const voiceModel = resolveVoiceModel(selectedVoiceId);
-      const utter = new SpeechSynthesisUtterance(text.replace(/\n+/g, ' '));
-      utter.lang = lang;
-      utter.rate = voiceModel.rateHint;
-      utter.pitch = voiceModel.pitchHint;
+  ): Promise<void> => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || speakTokenRef.current !== token) {
+      return;
+    }
+    const voices = await waitForBrowserVoices();
+    if (speakTokenRef.current !== token) return;
 
-      const voices = window.speechSynthesis.getVoices();
-      const femaleHint = /female|woman|heera|neerja|veena|lekha|priya|aditi|raveena|samantha|aria|jenny|zira/i;
-      const langPrefix = lang.split('-')[0] ?? 'en';
-      const preferred =
-        voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase() && femaleHint.test(v.name)) ||
-        voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase()) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix) && femaleHint.test(v.name)) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
+    const voiceModel = resolveVoiceModel(selectedVoiceIdRef.current);
+    const preferred = pickPreferredBrowserVoice(voices, lang, voiceModel.gender);
+    const speakable = cleanTextForSpeech(text, lang);
+    if (!speakable) return;
+
+    await new Promise<void>((resolve) => {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(speakable);
+      utter.lang = preferred?.lang || lang;
+      // Gentle, natural pacing for Indian English & Malayalam female clarity
+      utter.rate = lang === 'ml-IN' ? 0.9 : 0.94;
+      utter.pitch = voiceModel.gender === 'female'
+        ? (preferred && /india|neerja|heera|veena|lekha|priya|aditi|raveena|swara|sobhana/i.test(`${preferred.name} ${preferred.lang}`) ? 1.03 : 1.06)
+        : 0.96;
       if (preferred) utter.voice = preferred;
 
+      let pulseTimer = 0;
+      const stopPulse = () => {
+        window.clearInterval(pulseTimer);
+        speechLevelRef.current = 0;
+      };
+
       utter.onstart = () => {
-        if (speakTokenRef.current === token) setIsSpeaking(true);
+        if (speakTokenRef.current !== token) return;
+        setIsSpeaking(true);
+        setAudioBlocked(false);
+        let phase = 0;
+        pulseTimer = window.setInterval(() => {
+          if (speakTokenRef.current !== token) {
+            stopPulse();
+            return;
+          }
+          phase += 0.7;
+          speechLevelRef.current = 0.28 + Math.abs(Math.sin(phase)) * 0.42;
+        }, 90);
+      };
+      utter.onboundary = () => {
+        if (speakTokenRef.current === token) {
+          speechLevelRef.current = 0.65;
+        }
       };
       utter.onend = () => {
+        stopPulse();
         if (speakTokenRef.current === token) setIsSpeaking(false);
         resolve();
       };
-      utter.onerror = () => {
-        if (speakTokenRef.current === token) setIsSpeaking(false);
+      utter.onerror = (evt) => {
+        stopPulse();
+        if (speakTokenRef.current === token) {
+          setIsSpeaking(false);
+          if (evt.error === 'not-allowed') {
+            setAudioBlocked(true);
+            pendingSpeakRef.current = { text, lang };
+          }
+        }
         resolve();
       };
       window.speechSynthesis.speak(utter);
     });
+  };
 
   const playWavWithLipSync = async (
     base64: string,
     token: number,
+    metaForRetry: { text: string; lang: 'en-IN' | 'ml-IN'; ml?: string },
   ): Promise<void> => {
     const AudioContextCtor =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!audioCtxRef.current) {
+    if (!audioCtxRef.current && AudioContextCtor) {
       audioCtxRef.current = new AudioContextCtor();
     }
     const ctx = audioCtxRef.current;
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
 
-    const binary = window.atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
+    // Never hang indefinitely on ctx.resume() when browser autoplay policy blocks sound
+    if (ctx && ctx.state === 'suspended') {
+      await Promise.race([
+        ctx.resume().catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 350)),
+      ]);
     }
-
-    const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
     if (speakTokenRef.current !== token) return;
 
-    const source = ctx.createBufferSource();
-    source.buffer = audioBuffer;
+    if (ctx && ctx.state === 'running') {
+      const binary = window.atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
 
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 512;
-    analyser.smoothingTimeConstant = 0.65;
-    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+      const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+      if (speakTokenRef.current !== token) return;
 
-    source.connect(analyser);
-    analyser.connect(ctx.destination);
-    activeSourceRef.current = source;
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
 
-    setIsSpeaking(true);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.65;
+      const dataArray = new Uint8Array(analyser.frequencyBinCount);
 
-    const updateMeter = () => {
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+      activeSourceRef.current = source;
+
+      setAudioBlocked(false);
+      setIsSpeaking(true);
+
+      const updateMeter = () => {
+        if (speakTokenRef.current !== token) {
+          speechLevelRef.current = 0;
+          return;
+        }
+        analyser.getByteTimeDomainData(dataArray);
+        let sumSq = 0;
+        for (let i = 0; i < dataArray.length; i++) {
+          const norm = (dataArray[i]! - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / dataArray.length);
+        speechLevelRef.current = Math.min(1, rms * 3.8);
+        rafMeterRef.current = requestAnimationFrame(updateMeter);
+      };
+      updateMeter();
+
+      await new Promise<void>((resolve) => {
+        source.onended = () => {
+          cancelAnimationFrame(rafMeterRef.current);
+          speechLevelRef.current = 0;
+          if (activeSourceRef.current === source) activeSourceRef.current = null;
+          if (speakTokenRef.current === token) setIsSpeaking(false);
+          resolve();
+        };
+        source.start(0);
+      });
+      return;
+    }
+
+    // Fallback to HTMLAudioElement if Web Audio is still suspended
+    const el = new Audio(`data:audio/wav;base64,${base64}`);
+    htmlAudioRef.current = el;
+    let pulseTimer = 0;
+    const stopPulse = () => {
+      window.clearInterval(pulseTimer);
+      speechLevelRef.current = 0;
+    };
+    try {
+      await el.play();
       if (speakTokenRef.current !== token) {
-        speechLevelRef.current = 0;
+        el.pause();
         return;
       }
-      analyser.getByteTimeDomainData(dataArray);
-      let sumSq = 0;
-      for (let i = 0; i < dataArray.length; i++) {
-        const norm = (dataArray[i]! - 128) / 128;
-        sumSq += norm * norm;
+      setAudioBlocked(false);
+      setIsSpeaking(true);
+      let phase = 0;
+      pulseTimer = window.setInterval(() => {
+        phase += 0.65;
+        speechLevelRef.current = 0.25 + Math.abs(Math.sin(phase)) * 0.45;
+      }, 90);
+      await new Promise<void>((resolve) => {
+        el.onended = () => {
+          stopPulse();
+          if (htmlAudioRef.current === el) htmlAudioRef.current = null;
+          if (speakTokenRef.current === token) setIsSpeaking(false);
+          resolve();
+        };
+        el.onerror = () => {
+          stopPulse();
+          if (htmlAudioRef.current === el) htmlAudioRef.current = null;
+          if (speakTokenRef.current === token) setIsSpeaking(false);
+          resolve();
+        };
+      });
+    } catch {
+      stopPulse();
+      if (htmlAudioRef.current === el) htmlAudioRef.current = null;
+      if (speakTokenRef.current === token) {
+        setIsSpeaking(false);
+        setAudioBlocked(true);
+        pendingSpeakRef.current = metaForRetry;
       }
-      const rms = Math.sqrt(sumSq / dataArray.length);
-      speechLevelRef.current = Math.min(1, rms * 3.8);
-      rafMeterRef.current = requestAnimationFrame(updateMeter);
-    };
-    updateMeter();
-
-    await new Promise<void>((resolve) => {
-      source.onended = () => {
-        cancelAnimationFrame(rafMeterRef.current);
-        speechLevelRef.current = 0;
-        if (activeSourceRef.current === source) activeSourceRef.current = null;
-        if (speakTokenRef.current === token) setIsSpeaking(false);
-        resolve();
-      };
-      source.start(0);
-    });
+    }
   };
 
   const speakOnce = async (
     text: string,
     lang: 'en-IN' | 'ml-IN',
     token: number,
+    optionalMl?: string,
   ): Promise<void> => {
     const cleaned = text.trim();
     if (!cleaned || speakTokenRef.current !== token) return;
-    const model = resolveVoiceModel(selectedVoiceId);
+    const model = resolveVoiceModel(selectedVoiceIdRef.current);
 
     if (model.engine === 'browser') {
       await speakWithBrowserFallback(cleaned, lang, token);
       return;
     }
 
+    const cacheKey = `${model.geminiVoice || model.id}|${lang}|${cleanTextForSpeech(cleaned, lang)}`;
+    const clientCached = clientTtsCacheRef.current.get(cacheKey);
+    if (clientCached) {
+      setVoiceNote('');
+      await playWavWithLipSync(clientCached, token, { text: cleaned, lang, ml: optionalMl });
+      return;
+    }
+
     setLoadingVoice(true);
-    setVoiceNote('');
     try {
       const res = await authFetch('/api/tts/speak', {
         method: 'POST',
@@ -401,17 +583,26 @@ export function ClassroomView({
       }
       if (data.fallback === 'browser' || !data.audioBase64) {
         setLoadingVoice(false);
+        if (typeof data.notice === 'string' && data.notice) {
+          setVoiceNote(data.notice);
+        }
         await speakWithBrowserFallback(cleaned, lang, token);
         return;
       }
 
+      setVoiceNote('');
+      if (clientTtsCacheRef.current.size >= 40) {
+        const oldest = clientTtsCacheRef.current.keys().next().value;
+        if (oldest) clientTtsCacheRef.current.delete(oldest);
+      }
+      clientTtsCacheRef.current.set(cacheKey, String(data.audioBase64));
+
       setLoadingVoice(false);
-      await playWavWithLipSync(String(data.audioBase64), token);
-    } catch (err) {
+      await playWavWithLipSync(String(data.audioBase64), token, { text: cleaned, lang, ml: optionalMl });
+    } catch {
       setLoadingVoice(false);
       if (speakTokenRef.current !== token) return;
-      const reason = err instanceof Error ? err.message : 'Using device voice.';
-      setVoiceNote(`${reason} Switched to browser voice.`);
+      setVoiceNote('Using your device Indian female voice right now.');
       await speakWithBrowserFallback(cleaned, lang, token);
     }
   };
@@ -422,11 +613,11 @@ export function ClassroomView({
     optionalMalayalamText?: string,
     bypassMute = false,
   ) => {
-    if (!voiceEnabled && !bypassMute) return;
+    if (!voiceEnabledRef.current && !bypassMute) return;
     stopSpeaking();
     const token = speakTokenRef.current;
 
-    await speakOnce(text, lang, token);
+    await speakOnce(text, lang, token, optionalMalayalamText);
 
     if (
       lang === 'en-IN' &&
@@ -440,6 +631,8 @@ export function ClassroomView({
   };
 
   const handlePreviewVoice = () => {
+    setAudioBlocked(false);
+    pendingSpeakRef.current = null;
     const sample =
       malayalamVoiceover && malayalamAllowed
         ? `Hello ${studentName}! I am ${teacherName}. Let's enjoy learning maths together step by step.`
@@ -457,6 +650,7 @@ export function ClassroomView({
     forceMalayalam: boolean;
     lessonStep: number;
     isAutoStart?: boolean;
+    photo?: { base64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; name: string } | null;
     signal?: AbortSignal;
   }) => {
     const {
@@ -465,6 +659,7 @@ export function ClassroomView({
       forceMalayalam,
       lessonStep,
       isAutoStart = false,
+      photo = null,
       signal,
     } = params;
 
@@ -485,7 +680,7 @@ export function ClassroomView({
     } else {
       const userTurn: ChatMessageRow = {
         role: 'user',
-        messageEn: message,
+        messageEn: photo ? `[Photo: ${photo.name}]\n${message}` : message,
         messageMl: '',
         blackboardSteps: [],
       };
@@ -518,8 +713,8 @@ export function ClassroomView({
       }
       if (data.replyMl) setShowMalayalam(true);
       setExpression((data.expression as TeacherExpression) || 'pointing');
-      if (replyEn && voiceEnabledRef.current) {
-        void speakText(replyEn, 'en-IN', data.replyMl);
+      if (fullReply && voiceEnabledRef.current) {
+        void speakText(fullReply, 'en-IN', data.replyMl);
       }
     };
 
@@ -533,6 +728,9 @@ export function ClassroomView({
           requestMalayalam: forceMalayalam,
           lessonStep,
           isAutoStart,
+          ...(photo
+            ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
+            : {}),
         }),
       });
 
@@ -546,6 +744,9 @@ export function ClassroomView({
             message,
             requestMalayalam: forceMalayalam,
             lessonStep,
+            ...(photo
+              ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
+              : {}),
           }),
         });
         const data = await fallbackRes.json();
@@ -619,15 +820,47 @@ export function ClassroomView({
     }
   };
 
+  const handlePhotoPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setErrorMsg('Please attach a PNG, JPG, or WebP photo.');
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      setErrorMsg('Please choose a photo smaller than 4 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? '');
+      const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] ?? '' : '';
+      if (!base64) return;
+      setErrorMsg('');
+      setAttachedPhoto({
+        base64,
+        mimeType: file.type as 'image/png' | 'image/jpeg' | 'image/webp',
+        previewUrl: dataUrl,
+        name: file.name,
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleSend = async (customText?: string, forceMalayalam = false) => {
-    const text = (customText ?? input).trim();
+    const raw = (customText ?? input).trim();
+    const photo = attachedPhoto;
+    const text = raw || (photo ? 'Please help me read and solve the maths problem in this photo step by step.' : '');
     if (!text || loadingChat) return;
     setInput('');
+    setAttachedPhoto(null);
     await streamTutorTurn({
       chapter: activeChapter,
       message: text,
       forceMalayalam,
       lessonStep: activeStep,
+      photo,
     });
   };
 
@@ -931,6 +1164,26 @@ export function ClassroomView({
                 </span>
               )}
             </div>
+            {audioBlocked && (
+              <button
+                type="button"
+                data-audio-unlock="true"
+                onClick={() => {
+                  const queued = pendingSpeakRef.current;
+                  pendingSpeakRef.current = null;
+                  setAudioBlocked(false);
+                  if (queued) {
+                    void speakText(queued.text, queued.lang, queued.ml, true);
+                  } else {
+                    handlePreviewVoice();
+                  }
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-teal-700 text-white text-xs font-medium hover:bg-teal-800 transition-colors"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                Tap to enable {teacherName}&apos;s voice
+              </button>
+            )}
             {voiceNote && (
               <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-snug">
                 {voiceNote}
@@ -1009,6 +1262,27 @@ export function ClassroomView({
             </div>
           )}
 
+          {attachedPhoto && (
+            <div className="mx-3 mb-2 flex items-center gap-2.5 p-2 rounded-lg bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800">
+              <img
+                src={attachedPhoto.previewUrl}
+                alt="Attached homework problem"
+                className="w-10 h-10 rounded object-cover border border-teal-300/60"
+              />
+              <span className="text-xs text-slate-700 dark:text-slate-200 truncate flex-1">
+                {attachedPhoto.name}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAttachedPhoto(null)}
+                aria-label="Remove attached photo"
+                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Input composer */}
           <form
             onSubmit={(e) => {
@@ -1017,6 +1291,20 @@ export function ClassroomView({
             }}
             className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2"
           >
+            <label
+              className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
+              title="Attach photo of a math problem"
+              aria-label="Attach photo of a math problem"
+            >
+              <ImagePlus className="w-4 h-4" />
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={handlePhotoPick}
+                disabled={loadingChat}
+              />
+            </label>
             <button
               type="button"
               onClick={toggleVoiceInput}
@@ -1038,7 +1326,7 @@ export function ClassroomView({
             />
             <button
               type="submit"
-              disabled={loadingChat || !input.trim()}
+              disabled={loadingChat || (!input.trim() && !attachedPhoto)}
               aria-label="Send message"
               className="p-2.5 rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-40 shrink-0"
             >

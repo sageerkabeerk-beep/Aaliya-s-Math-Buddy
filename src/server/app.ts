@@ -40,7 +40,7 @@ import { cleanTextForSpeech, resolveVoiceModel } from '../lib/voice-models.ts';
 
 export const app = express();
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 app.use('/api', (_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -151,10 +151,13 @@ async function unlockAchievement(
 // Public health & curriculum catalog
 // ---------------------------------------------------------------------------
 app.get('/api/health', (_req: Request, res: Response) => {
+  const apiKey = process.env['GEMINI_API_KEY'];
   res.json({
     status: 'ok',
     backend: 'appwrite',
     appwriteConfigured: isAppwriteConfigured(),
+    geminiConfigured: Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY'),
+    tutorModel: TUTOR_MODEL,
   });
 });
 
@@ -553,6 +556,8 @@ const tutorChatSchema = z.object({
   requestMalayalam: z.boolean().optional(),
   lessonStep: z.number().int().min(1).max(10).optional(),
   isAutoStart: z.boolean().optional(),
+  imageBase64: z.string().max(5_500_000).optional(),
+  imageMimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']).optional(),
 });
 
 const studentNameCache = new Map<string, { name: string; expiresAt: number }>();
@@ -704,6 +709,8 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
     requestMalayalam = false,
     lessonStep = 1,
     isAutoStart = false,
+    imageBase64,
+    imageMimeType,
   } = parsed.data;
 
   try {
@@ -737,10 +744,17 @@ Then, on a new line at the very end, output ${META_MARKER} followed immediately 
 Allowed expression values: welcoming, explaining, pointing, encouraging, celebrating.`;
 
     const ai = getGeminiClient();
+    const streamInput =
+      imageBase64 && imageMimeType
+        ? [
+            { type: 'image' as const, mime_type: imageMimeType, data: imageBase64 },
+            { type: 'text' as const, text: ctx.input },
+          ]
+        : ctx.input;
     const stream = await ai.interactions.create({
       model: TUTOR_MODEL,
       system_instruction: streamSystem,
-      input: ctx.input,
+      input: streamInput,
       generation_config: FAST_THINKING_CONFIG,
       stream: true,
       store: false,
@@ -842,7 +856,14 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
   }
 
   try {
-    const { chapterId, message, requestMalayalam = false, lessonStep = 1 } = parsed.data;
+    const {
+      chapterId,
+      message,
+      requestMalayalam = false,
+      lessonStep = 1,
+      imageBase64,
+      imageMimeType,
+    } = parsed.data;
     const ctx = await prepareTutorContext({
       studentId,
       chapterId,
@@ -856,10 +877,18 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
     }
 
     const ai = getGeminiClient();
+    const promptText = `${ctx.input}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`;
+    const chatInput =
+      imageBase64 && imageMimeType
+        ? [
+            { type: 'image' as const, mime_type: imageMimeType, data: imageBase64 },
+            { type: 'text' as const, text: promptText },
+          ]
+        : promptText;
     const interaction = await ai.interactions.create({
       model: TUTOR_MODEL,
       system_instruction: `${ctx.systemInstruction}\nReturn valid JSON matching the schema.`,
-      input: `${ctx.input}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`,
+      input: chatInput,
       generation_config: FAST_THINKING_CONFIG,
       store: false,
       response_format: {
@@ -915,7 +944,23 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
 // Realistic Teacher Voice Synthesis (Gemini 3.8 TTS · en-IN & ml-IN)
 // ---------------------------------------------------------------------------
 const ttsCache = new Map<string, { audioBase64: string; mimeType: string }>();
-const MAX_TTS_CACHE = 36;
+const MAX_TTS_CACHE = 120;
+const ttsModelCooldownUntil = new Map<string, number>();
+
+function parseRetryMsFromError(error: unknown): number {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  // Matches e.g. "Please retry in 11h19m24s" or "Please retry in 21s"
+  const retryMatch = msg.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
+  if (retryMatch && (retryMatch[1] || retryMatch[2] || retryMatch[3])) {
+    const h = Number(retryMatch[1] || 0);
+    const m = Number(retryMatch[2] || 0);
+    const s = Number(retryMatch[3] || 0);
+    const ms = Math.round((h * 3600 + m * 60 + s) * 1000);
+    if (ms > 0) return Math.min(ms, 12 * 60 * 60 * 1000);
+  }
+  if (/per day/i.test(msg)) return 30 * 60 * 1000;
+  return 60 * 1000;
+}
 
 const ttsSchema = z.object({
   text: z.string().trim().min(1).max(1600),
@@ -951,10 +996,10 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
       return;
     }
 
-    const cacheKey = `${voice.id}|${language}|${spokenText}`;
+    // Cache by voice persona + language + text so switching/failover reuses cached clips
+    const cacheKey = `${voice.geminiVoice}|${voice.gender}|${language}|${spokenText}`;
     const cached = ttsCache.get(cacheKey);
     if (cached) {
-      // Refresh LRU position
       ttsCache.delete(cacheKey);
       ttsCache.set(cacheKey, cached);
       res.json({
@@ -970,53 +1015,105 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
 
     const audioAi = getGeminiAudioClient();
     const style = language === 'ml-IN' ? voice.mlStyle : voice.enStyle;
+    const altModel =
+      voice.geminiModel === 'gemini-3.8-flash-lite-tts'
+        ? 'gemini-3.8-flash-tts'
+        : 'gemini-3.8-flash-lite-tts';
+    const candidateModels = [voice.geminiModel, altModel];
+    const now = Date.now();
+    let hitRateLimit = false;
+    let lastError: unknown = null;
 
-    const interaction = await audioAi.interactions.create({
-      model: voice.geminiModel,
-      input: [
-        {
-          type: 'text',
-          text: spokenText,
-          annotations: [
+    for (const modelName of candidateModels) {
+      const blockedUntil = ttsModelCooldownUntil.get(modelName) ?? 0;
+      if (blockedUntil > now) {
+        hitRateLimit = true;
+        continue;
+      }
+      try {
+        const interaction = await audioAi.interactions.create({
+          model: modelName,
+          input: [
             {
-              type: 'speech_metadata',
-              style,
+              type: 'text',
+              text: spokenText,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style,
+                },
+              ],
             },
           ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language,
-            voice: voice.geminiVoice,
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language,
+                voice: voice.geminiVoice,
+              },
+            ],
           },
-        ],
-      },
-      store: false,
-    });
+          store: false,
+        });
 
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
-      res.status(502).json({ error: 'Voice generator did not return audio data.' });
+        const audio = interaction.output_audio;
+        if (!audio?.data) {
+          lastError = new Error(`No audio returned from ${modelName}`);
+          continue;
+        }
+
+        const mimeType = audio.mime_type || 'audio/wav';
+        if (ttsCache.size >= MAX_TTS_CACHE) {
+          const oldestKey = ttsCache.keys().next().value;
+          if (oldestKey) ttsCache.delete(oldestKey);
+        }
+        ttsCache.set(cacheKey, { audioBase64: audio.data, mimeType });
+
+        res.json({
+          audioBase64: audio.data,
+          mimeType,
+          voiceId: voice.id,
+          model: modelName,
+          language,
+          failover: modelName !== voice.geminiModel,
+          cached: false,
+        });
+        return;
+      } catch (err) {
+        lastError = err;
+        const raw = err instanceof Error ? err.message : String(err ?? '');
+        const status = (err as { status?: number; statusCode?: number })?.status ??
+          (err as { status?: number; statusCode?: number })?.statusCode;
+        if (status === 429 || /RESOURCE_EXHAUSTED|429|rate limit|too_many_requests/i.test(raw)) {
+          hitRateLimit = true;
+          ttsModelCooldownUntil.set(modelName, Date.now() + parseRetryMsFromError(err));
+          continue;
+        }
+        // On non-429 model errors (404/5xx), try the alternate Gemini TTS model once
+        continue;
+      }
+    }
+
+    if (hitRateLimit) {
+      res.json({
+        fallback: 'browser',
+        voiceId: voice.id,
+        language,
+        rateLimited: true,
+        notice: 'Gemini cloud voice quota reached for now — using your device Indian female voice.',
+      });
       return;
     }
 
-    const mimeType = audio.mime_type || 'audio/wav';
-    if (ttsCache.size >= MAX_TTS_CACHE) {
-      const oldestKey = ttsCache.keys().next().value;
-      if (oldestKey) ttsCache.delete(oldestKey);
+    if (lastError) {
+      console.error('Gemini TTS error:', lastError);
     }
-    ttsCache.set(cacheKey, { audioBase64: audio.data, mimeType });
-
     res.json({
-      audioBase64: audio.data,
-      mimeType,
+      fallback: 'browser',
       voiceId: voice.id,
-      model: voice.geminiModel,
       language,
-      cached: false,
+      notice: 'Cloud voice is temporarily unavailable — using your device voice.',
     });
   } catch (error) {
     console.error('Gemini TTS error:', error);

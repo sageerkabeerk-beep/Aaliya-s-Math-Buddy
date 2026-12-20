@@ -133,19 +133,36 @@ export function cleanTextForSpeech(input: string, lang: 'en-IN' | 'ml-IN'): stri
     .replace(/__/g, '')
     .replace(/`+/g, '')
     .replace(/#+\s*/g, '')
+    .replace(/[•·]/g, ', ')
     .replace(/\n+/g, '. ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
   if (lang === 'en-IN') {
     out = out
+      .replace(/\bCh\.\s*(\d+)/gi, 'Chapter $1')
+      .replace(/\bpp\.\s*(\d+)\s*[–-]\s*(\d+)/gi, 'pages $1 to $2')
+      .replace(/\bp\.\s*(\d+)/gi, 'page $1')
+      .replace(/\be\.g\.,?/gi, 'for example')
+      .replace(/\bi\.e\.,?/gi, 'that is')
+      .replace(/(\d)\s*[–-]\s*(\d)/g, '$1 to $2')
       .replace(/₹\s*(\d)/g, 'rupees $1')
+      .replace(/Rs\.?\s*(\d)/gi, 'rupees $1')
+      .replace(/(\d)\s*cm\b/g, '$1 centimetres')
+      .replace(/(\d)\s*mm\b/g, '$1 millimetres')
+      .replace(/(\d)\s*km\b/g, '$1 kilometres')
+      .replace(/(\d)\s*kg\b/g, '$1 kilograms')
+      .replace(/(\d)\s*ml\b/g, '$1 millilitres')
+      .replace(/(\d)\s*g\b/g, '$1 grams')
+      .replace(/(\d)\s*m\b/g, '$1 metres')
       .replace(/×/g, ' times ')
       .replace(/÷/g, ' divided by ')
       .replace(/=/g, ' equals ')
       .replace(/\+/g, ' plus ')
       .replace(/−/g, ' minus ')
       .replace(/%/g, ' percent ')
+      .replace(/°C\b/g, ' degrees Celsius')
+      .replace(/°F\b/g, ' degrees Fahrenheit')
       .replace(/°/g, ' degrees ')
       .replace(/π/g, ' pi ')
       .replace(/²/g, ' squared ')
@@ -161,3 +178,59 @@ export function cleanTextForSpeech(input: string, lang: 'en-IN' | 'ml-IN'): stri
 
   return out.replace(/\s{2,}/g, ' ').slice(0, 1200).trim();
 }
+
+const FEMALE_VOICE_HINT =
+  /\b(female|woman|neerja|heera|veena|lekha|priya|aditi|raveena|kalpana|swara|aarti|kavya|meera|ananya|shruti|sobhana|isha|tara|divya|nisha|asha|geeta|pooja|anita|samantha|aria|jenny|zira|karen|moira|tessa|fiona|victoria|ava|allison|susan|sonia|libby|natasha|google uk english female|google us english)\b/i;
+
+const MALE_VOICE_HINT =
+  /\b(male|man|ravi|prabhat|rishi|mohan|hemant|madhur|arjun|midhun|david|mark|george|daniel|alex|fred|tom|oliver|james|ryan|guy|christopher|eric|roger|steffan|brian|william|connor|sam)\b/i;
+
+export function pickPreferredBrowserVoice(
+  voices: SpeechSynthesisVoice[],
+  lang: 'en-IN' | 'ml-IN',
+  preferredGender: 'female' | 'male' = 'female',
+): SpeechSynthesisVoice | undefined {
+  if (!voices.length) return undefined;
+  const targetLang = lang.toLowerCase();
+  const langPrefix = targetLang.split('-')[0] ?? 'en';
+
+  const isExactLang = (v: SpeechSynthesisVoice) =>
+    v.lang.toLowerCase() === targetLang || v.lang.toLowerCase().replace('_', '-') === targetLang;
+  const isSamePrefix = (v: SpeechSynthesisVoice) =>
+    v.lang.toLowerCase().startsWith(`${langPrefix}-`) || v.lang.toLowerCase() === langPrefix;
+  const isNaturalQuality = (v: SpeechSynthesisVoice) =>
+    /\b(natural|neural|online|enhanced|premium|google)\b/i.test(v.name);
+  const isIndianNamed = (v: SpeechSynthesisVoice) =>
+    /\b(india|indian|neerja|heera|veena|lekha|priya|aditi|raveena|kalpana|swara|aarti|kavya|meera|sobhana|shruti)\b/i.test(
+      `${v.name} ${v.lang}`,
+    );
+
+  const rankSort = (list: SpeechSynthesisVoice[]) =>
+    [...list].sort((a, b) => Number(isNaturalQuality(b)) - Number(isNaturalQuality(a)));
+
+  if (preferredGender === 'female') {
+    const isFemale = (v: SpeechSynthesisVoice) =>
+      FEMALE_VOICE_HINT.test(v.name) && !MALE_VOICE_HINT.test(v.name);
+    const isNotMale = (v: SpeechSynthesisVoice) => !MALE_VOICE_HINT.test(v.name);
+
+    return (
+      rankSort(voices.filter((v) => isExactLang(v) && isFemale(v)))[0] ||
+      rankSort(voices.filter((v) => isIndianNamed(v) && isFemale(v)))[0] ||
+      rankSort(voices.filter((v) => isExactLang(v) && isNotMale(v)))[0] ||
+      rankSort(voices.filter((v) => isSamePrefix(v) && isFemale(v)))[0] ||
+      rankSort(voices.filter((v) => isSamePrefix(v) && isNotMale(v)))[0] ||
+      voices.find(isExactLang) ||
+      voices.find(isSamePrefix)
+    );
+  }
+
+  const isMale = (v: SpeechSynthesisVoice) =>
+    MALE_VOICE_HINT.test(v.name) && !FEMALE_VOICE_HINT.test(v.name);
+  return (
+    rankSort(voices.filter((v) => isExactLang(v) && isMale(v)))[0] ||
+    rankSort(voices.filter((v) => isExactLang(v)))[0] ||
+    rankSort(voices.filter((v) => isSamePrefix(v) && isMale(v)))[0] ||
+    voices.find(isSamePrefix)
+  );
+}
+
