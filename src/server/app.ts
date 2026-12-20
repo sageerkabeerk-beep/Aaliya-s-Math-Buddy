@@ -552,6 +552,7 @@ const tutorChatSchema = z.object({
   message: z.string().trim().min(1).max(1500),
   requestMalayalam: z.boolean().optional(),
   lessonStep: z.number().int().min(1).max(10).optional(),
+  isAutoStart: z.boolean().optional(),
 });
 
 const studentNameCache = new Map<string, { name: string; expiresAt: number }>();
@@ -627,6 +628,7 @@ async function persistTutorTurn(params: {
   teacherName: string;
   userMessage: string;
   requestMalayalam: boolean;
+  skipUserMessage?: boolean;
   replyData: {
     replyEn: string;
     replyMl?: string;
@@ -640,16 +642,20 @@ async function persistTutorTurn(params: {
     ? `${params.replyData.replyEn}\n\n${params.replyData.followUpQuestion}`
     : params.replyData.replyEn;
   await Promise.allSettled([
-    tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
-      studentId: params.studentId,
-      chapterId: params.chapterId,
-      role: 'user',
-      messageEn: params.userMessage,
-      messageMl: '',
-      blackboardSteps: '[]',
-      visualMode: params.visualMode,
-      createdAt: now,
-    }),
+    ...(params.skipUserMessage
+      ? []
+      : [
+          tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
+            studentId: params.studentId,
+            chapterId: params.chapterId,
+            role: 'user',
+            messageEn: params.userMessage,
+            messageMl: '',
+            blackboardSteps: '[]',
+            visualMode: params.visualMode,
+            createdAt: now,
+          }),
+        ]),
     tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
       studentId: params.studentId,
       chapterId: params.chapterId,
@@ -664,9 +670,14 @@ async function persistTutorTurn(params: {
       studentId: params.studentId,
       chapterId: params.chapterId,
       activityType: 'chat_turn',
-      summary: `Asked ${params.teacherName} about ${params.chapterTitle}`,
+      summary: params.skipUserMessage
+        ? `Started lesson in ${params.chapterTitle}`
+        : `Asked ${params.teacherName} about ${params.chapterTitle}`,
       durationMinutes: 1,
-      metadata: JSON.stringify({ requestMalayalam: params.requestMalayalam }),
+      metadata: JSON.stringify({
+        requestMalayalam: params.requestMalayalam,
+        autoStart: Boolean(params.skipUserMessage),
+      }),
       createdAt: new Date().toISOString(),
     }),
   ]);
@@ -687,7 +698,13 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
     return;
   }
 
-  const { chapterId, message, requestMalayalam = false, lessonStep = 1 } = parsed.data;
+  const {
+    chapterId,
+    message,
+    requestMalayalam = false,
+    lessonStep = 1,
+    isAutoStart = false,
+  } = parsed.data;
 
   try {
     const ctx = await prepareTutorContext({
@@ -797,6 +814,7 @@ Allowed expression values: welcoming, explaining, pointing, encouraging, celebra
       teacherName: ctx.teacherName,
       userMessage: message,
       requestMalayalam,
+      skipUserMessage: isAutoStart,
       replyData,
     }).catch((err) => console.warn('[Tutor stream persist]', err));
   } catch (error) {

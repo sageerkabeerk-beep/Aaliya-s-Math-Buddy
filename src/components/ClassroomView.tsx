@@ -44,6 +44,7 @@ interface ClassroomViewProps {
 }
 
 const QUICK_COMMANDS = [
+  { label: 'Start lesson', text: 'Greet me warmly and teach the first concept of this chapter with one simple Indian example.', ml: false },
   { label: 'Explain again', text: 'Teacher, please explain this again in a simpler way.', ml: false },
   { label: 'Easy example', text: 'Please give me an easy real-life Indian example.', ml: false },
   { label: 'Show on blackboard', text: 'Show me step by step on the blackboard.', ml: false },
@@ -111,6 +112,10 @@ export function ClassroomView({
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const rafMeterRef = useRef<number>(0);
   const speakTokenRef = useRef<number>(0);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const autoStartedChapterRef = useRef<string | null>(null);
+  const voiceEnabledRef = useRef<boolean>(voiceEnabled);
+  voiceEnabledRef.current = voiceEnabled;
 
   // Sync default voice model if user has no local override yet
   useEffect(() => {
@@ -179,8 +184,12 @@ export function ClassroomView({
   }, []);
 
   useEffect(() => {
+    stopSpeaking();
+    streamAbortRef.current?.abort();
+
     const p = progress.find((item) => item.chapterId === activeChapter.id);
-    setActiveStep(p?.currentStep || 1);
+    const initialStep = p?.currentStep || 1;
+    setActiveStep(initialStep);
     setBlackboardLines([
       `Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`,
       `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
@@ -190,35 +199,63 @@ export function ClassroomView({
     setErrorMsg('');
 
     let cancelled = false;
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
     (async () => {
       try {
-        const res = await authFetch(`/api/chat/${activeChapter.id}`);
-        if (!res.ok) return;
-        const data = await res.json();
+        const res = await authFetch(`/api/chat/${activeChapter.id}`, {
+          signal: controller.signal,
+        });
         if (cancelled) return;
+        const data = res.ok ? await res.json() : { messages: [] };
+        if (cancelled) return;
+
         if (Array.isArray(data.messages) && data.messages.length > 0) {
           setMessages(data.messages);
           const lastAssistant = [...data.messages].reverse().find((m: ChatMessageRow) => m.role === 'assistant');
           if (lastAssistant?.blackboardSteps?.length) {
             setBlackboardLines(lastAssistant.blackboardSteps);
           }
+          if (autoStartedChapterRef.current !== activeChapter.id) {
+            autoStartedChapterRef.current = activeChapter.id;
+            if (voiceEnabledRef.current) {
+              const welcomeBack = `Welcome back, ${studentName}! Ready to continue Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}? Let's pick up right where we left off!`;
+              void speakText(welcomeBack, 'en-IN', undefined);
+            }
+          }
         } else {
-          setMessages([
-            {
-              role: 'assistant',
-              messageEn: `Hello ${studentName}! Welcome to Chapter ${activeChapter.chapterNumber}: ${activeChapter.title} (Pages ${activeChapter.startPage}–${activeChapter.endPage}). Don't worry about mistakes — mistakes help us learn! What would you like to explore first?`,
-              messageMl: activeChapter.malayalamSummary,
-              blackboardSteps: activeChapter.learningObjectives.slice(0, 3),
-            },
-          ]);
+          // Brand-new chapter: greet and automatically start teaching Step 1 live!
+          setMessages([]);
+          if (autoStartedChapterRef.current !== activeChapter.id) {
+            autoStartedChapterRef.current = activeChapter.id;
+            const openingPrompt = `Greet ${studentName} warmly, welcome them to Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}), immediately teach the first key concept simply using one relatable Indian daily-life example (₹, Kerala/school/home), write 2–3 crisp points for the blackboard, and finish with one friendly warm-up question to begin!`;
+            await streamTutorTurn({
+              chapter: activeChapter,
+              message: openingPrompt,
+              forceMalayalam: false,
+              lessonStep: initialStep,
+              isAutoStart: true,
+              signal: controller.signal,
+            });
+          }
         }
-      } catch {
-        // Keep welcome prompt on transient fetch failure
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' || cancelled) return;
+        setMessages([
+          {
+            role: 'assistant',
+            messageEn: `Hello ${studentName}! Welcome to Chapter ${activeChapter.chapterNumber}: ${activeChapter.title} (Pages ${activeChapter.startPage}–${activeChapter.endPage}). ${activeChapter.summary} Let's start with Step 1!`,
+            messageMl: activeChapter.malayalamSummary,
+            blackboardSteps: activeChapter.learningObjectives.slice(0, 3),
+          },
+        ]);
       }
     })();
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChapter.id]);
@@ -414,21 +451,28 @@ export function ClassroomView({
     void speakText(sample, 'en-IN', mlSample, true);
   };
 
-  const handleSend = async (customText?: string, forceMalayalam = false) => {
-    const text = (customText ?? input).trim();
-    if (!text || loadingChat) return;
-    setErrorMsg('');
-    setInput('');
-    setLoadingChat(true);
-    setExpression('explaining');
+  const streamTutorTurn = async (params: {
+    chapter: TextbookChapter;
+    message: string;
+    forceMalayalam: boolean;
+    lessonStep: number;
+    isAutoStart?: boolean;
+    signal?: AbortSignal;
+  }) => {
+    const {
+      chapter,
+      message,
+      forceMalayalam,
+      lessonStep,
+      isAutoStart = false,
+      signal,
+    } = params;
 
-    const userTurn: ChatMessageRow = {
-      role: 'user',
-      messageEn: text,
-      messageMl: '',
-      blackboardSteps: [],
-    };
-    const streamId = `stream-${Date.now()}`;
+    setErrorMsg('');
+    setLoadingChat(true);
+    setExpression(isAutoStart ? 'welcoming' : 'explaining');
+
+    const streamId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const placeholderTurn: ChatMessageRow = {
       id: streamId,
       role: 'assistant',
@@ -436,7 +480,17 @@ export function ClassroomView({
       messageMl: '',
       blackboardSteps: [],
     };
-    setMessages((prev) => [...prev, userTurn, placeholderTurn]);
+    if (isAutoStart) {
+      setMessages([placeholderTurn]);
+    } else {
+      const userTurn: ChatMessageRow = {
+        role: 'user',
+        messageEn: message,
+        messageMl: '',
+        blackboardSteps: [],
+      };
+      setMessages((prev) => [...prev, userTurn, placeholderTurn]);
+    }
 
     const applyFinalReply = (data: {
       replyEn?: string;
@@ -464,7 +518,7 @@ export function ClassroomView({
       }
       if (data.replyMl) setShowMalayalam(true);
       setExpression((data.expression as TeacherExpression) || 'pointing');
-      if (replyEn) {
+      if (replyEn && voiceEnabledRef.current) {
         void speakText(replyEn, 'en-IN', data.replyMl);
       }
     };
@@ -472,24 +526,26 @@ export function ClassroomView({
     try {
       const res = await authFetch('/api/tutor/chat/stream', {
         method: 'POST',
+        signal,
         body: JSON.stringify({
-          chapterId: activeChapter.id,
-          message: text,
+          chapterId: chapter.id,
+          message,
           requestMalayalam: forceMalayalam,
-          lessonStep: activeStep,
+          lessonStep,
+          isAutoStart,
         }),
       });
 
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
-        // Fallback to standard JSON endpoint if stream endpoint isn't available
         const fallbackRes = await authFetch('/api/tutor/chat', {
           method: 'POST',
+          signal,
           body: JSON.stringify({
-            chapterId: activeChapter.id,
-            message: text,
+            chapterId: chapter.id,
+            message,
             requestMalayalam: forceMalayalam,
-            lessonStep: activeStep,
+            lessonStep,
           }),
         });
         const data = await fallbackRes.json();
@@ -543,12 +599,36 @@ export function ClassroomView({
         applyFinalReply({ replyEn: streamedText.trim() });
       }
     } catch (err) {
-      setMessages((prev) => prev.filter((m) => m.id !== streamId || m.messageEn.length > 0));
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
-      setExpression('encouraging');
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      if (isAutoStart) {
+        // Friendly offline/fallback lesson intro so chapter still greets & teaches immediately
+        const fallbackIntro = `Hello ${studentName}! Welcome to Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.learningObjectives[0] ? `Today we will learn to ${chapter.learningObjectives[0].toLowerCase()}.` : ''} Look at the interactive visual demo on the left to get started!`;
+        applyFinalReply({
+          replyEn: fallbackIntro,
+          replyMl: chapter.malayalamSummary,
+          blackboardSteps: chapter.learningObjectives.slice(0, 3),
+          expression: 'welcoming',
+        });
+      } else {
+        setMessages((prev) => prev.filter((m) => m.id !== streamId || m.messageEn.length > 0));
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
+        setExpression('encouraging');
+      }
     } finally {
       setLoadingChat(false);
     }
+  };
+
+  const handleSend = async (customText?: string, forceMalayalam = false) => {
+    const text = (customText ?? input).trim();
+    if (!text || loadingChat) return;
+    setInput('');
+    await streamTutorTurn({
+      chapter: activeChapter,
+      message: text,
+      forceMalayalam,
+      lessonStep: activeStep,
+    });
   };
 
   const handleStepComplete = async (stepIndex: number) => {
