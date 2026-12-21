@@ -23,6 +23,8 @@ interface Classroom3DProps {
   reducedMotion?: boolean;
   /** Live audio RMS amplitude (0..1) driven by Web Audio AnalyserNode for lip-sync. */
   speechLevelRef?: MutableRefObject<number>;
+  /** Optional wrapper classes to control sizing inside split single-view layouts. */
+  containerClassName?: string;
 }
 
 const AVATAR_PALETTES = {
@@ -605,10 +607,11 @@ export function Classroom3D({
   visualMode,
   reducedMotion = false,
   speechLevelRef,
+  containerClassName,
 }: Classroom3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('classroom');
-  const [hudOpen, setHudOpen] = useState(true);
+  const [hudOpen, setHudOpen] = useState(false);
 
   const presetRef = useRef<{
     active: boolean;
@@ -1858,19 +1861,22 @@ export function Classroom3D({
 
     const handleResize = () => {
       if (!container || disposed) return;
-      const w = Math.max(container.clientWidth, 280);
-      const h = Math.max(container.clientHeight, 240);
+      const w = Math.max(container.clientWidth, 260);
+      const h = Math.max(container.clientHeight, 200);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
     };
     window.addEventListener('resize', handleResize);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
+    if (ro && container) ro.observe(container);
 
     tick();
 
     return () => {
       disposed = true;
       window.removeEventListener('resize', handleResize);
+      ro?.disconnect();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       controls.dispose();
@@ -1890,7 +1896,12 @@ export function Classroom3D({
   }, []);
 
   return (
-    <div className="relative w-full h-[360px] sm:h-[420px] lg:h-[460px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-[#EFE9DF]">
+    <div
+      className={
+        containerClassName ??
+        'relative w-full h-[360px] sm:h-[420px] lg:h-[460px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-[#EFE9DF]'
+      }
+    >
       <div ref={mountRef} className="w-full h-full" />
 
       {/* Minimal top-left static teacher badge */}

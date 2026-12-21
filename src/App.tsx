@@ -287,7 +287,13 @@ export default function App() {
       </div>
 
       {/* Main content container */}
-      <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-8 space-y-8">
+      <main
+        className={
+          page === 'classroom'
+            ? 'flex-1 w-full max-w-[1680px] mx-auto px-3 sm:px-5 py-3 space-y-3'
+            : 'flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-8 space-y-8'
+        }
+      >
         {errorMsg && (
           <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300">
             {errorMsg}
@@ -521,7 +527,11 @@ export default function App() {
       </main>
 
       {/* Clean footer with theme switch and account control */}
-      <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D131A] px-4 sm:px-8 py-5 no-print">
+      <footer
+        className={`border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D131A] px-4 sm:px-8 py-5 no-print ${
+          page === 'classroom' ? 'lg:hidden' : ''
+        }`}
+      >
         <div className="max-w-[1280px] mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
           <div>
             {appName} · {settings?.schoolName ?? 'The Oxford School, Trivandrum, Kerala'}

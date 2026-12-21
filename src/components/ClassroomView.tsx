@@ -1428,18 +1428,18 @@ export function ClassroomView({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Chapter selector & workspace bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
-        <div className="min-w-0">
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            {activeChapter.textbookTitle} · Pages {activeChapter.startPage}–{activeChapter.endPage}
-          </p>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-slate-50 mt-0.5">
-            Chapter {activeChapter.chapterNumber}: {activeChapter.title}
+    <div className="space-y-2.5">
+      {/* Compact chapter selector & workspace bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+        <div className="min-w-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+          <h1 className="font-display text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-50 truncate">
+            Ch. {activeChapter.chapterNumber}: {activeChapter.title}
           </h1>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+            Pages {activeChapter.startPage}–{activeChapter.endPage}
+          </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <select
             value={activeChapter.id}
             onChange={(e) => {
@@ -1447,7 +1447,7 @@ export function ClassroomView({
               if (found) onSelectChapter(found);
             }}
             aria-label="Choose chapter"
-            className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100"
+            className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 max-w-[230px]"
           >
             {chapters.map((c) => (
               <option key={c.id} value={c.id}>
@@ -1458,24 +1458,24 @@ export function ClassroomView({
           <button
             type="button"
             onClick={onToggleReducedMotion}
-            className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             {reducedMotion ? 'Motion: Reduced' : 'Motion: Standard'}
           </button>
           <button
             type="button"
             onClick={() => onGoToPractice(activeChapter.id)}
-            className="inline-flex items-center gap-1 px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap"
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap"
           >
             Chapter Quiz
-            <ChevronRight className="w-4 h-4" />
+            <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      {/* 10-step methodology strip */}
-      <div className="overflow-x-auto pb-1">
-        <div className="flex items-center gap-1.5 min-w-max">
+      {/* Compact 10-step methodology strip */}
+      <div className="overflow-x-auto pb-0.5">
+        <div className="flex items-center gap-1 min-w-max">
           {LESSON_STEPS.map((s) => {
             const done = (chProgress?.currentStep ?? 0) >= s.step;
             const current = activeStep === s.step;
@@ -1484,7 +1484,7 @@ export function ClassroomView({
                 key={s.step}
                 type="button"
                 onClick={() => handleStepComplete(s.step)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
                   current
                     ? 'bg-teal-700 text-white'
                     : done
@@ -1492,7 +1492,7 @@ export function ClassroomView({
                       : 'bg-white dark:bg-[#151E29] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-teal-500'
                 }`}
               >
-                {done && <CheckCircle2 className="w-3.5 h-3.5" />}
+                {done && <CheckCircle2 className="w-3 h-3" />}
                 <span>{s.step}. {s.label}</span>
               </button>
             );
@@ -1500,9 +1500,10 @@ export function ClassroomView({
         </div>
       </div>
 
-      {/* Main split: 3D Classroom + Visual Stage | AI Teacher Dialogue */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div className="lg:col-span-7 space-y-5">
+      {/* Single-view studio: Classroom Board + Visual Example (Left) | AI Teacher Chat (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch lg:h-[calc(100vh-176px)] lg:min-h-[540px] lg:max-h-[820px]">
+        <div className="lg:col-span-7 flex flex-col gap-2.5 min-h-0">
+          {/* Top-left: 3D Classroom & Blackboard */}
           <Classroom3D
             teacherName={teacherName}
             avatarStyle={avatarStyle}
@@ -1513,49 +1514,59 @@ export function ClassroomView({
             visualMode={activeChapter.visualMode}
             reducedMotion={reducedMotion}
             speechLevelRef={speechLevelRef}
+            containerClassName="relative w-full h-[260px] sm:h-[300px] lg:h-auto lg:flex-[50] lg:min-h-[240px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-[#EFE9DF]"
           />
 
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 w-fit">
-            <button
-              type="button"
-              onClick={() => setActiveTab('visual')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                activeTab === 'visual'
-                  ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
-                  : 'text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Interactive Visual Demo
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('scratchpad')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                activeTab === 'scratchpad'
-                  ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
-                  : 'text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Student Blackboard
-            </button>
+          {/* Bottom-left: Interactive Visual Example & Student Blackboard (always visible, scrolls internally) */}
+          <div className="flex flex-col lg:flex-[50] lg:min-h-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] overflow-hidden">
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 shrink-0">
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 w-fit">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('visual')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    activeTab === 'visual'
+                      ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Interactive Visual Demo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('scratchpad')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    activeTab === 'scratchpad'
+                      ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Student Blackboard
+                </button>
+              </div>
+              <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                Ch. {activeChapter.chapterNumber} visual aid
+              </span>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-2.5">
+              {activeTab === 'visual' ? (
+                <VisualDemoPanel
+                  visualMode={activeChapter.visualMode}
+                  chapterTitle={activeChapter.title}
+                  chapterNumber={activeChapter.chapterNumber}
+                  workedExamples={activeChapter.workedExamples}
+                  reducedMotion={reducedMotion}
+                />
+              ) : (
+                <ScratchpadCanvas />
+              )}
+            </div>
           </div>
-
-          {activeTab === 'visual' ? (
-            <VisualDemoPanel
-              visualMode={activeChapter.visualMode}
-              chapterTitle={activeChapter.title}
-              chapterNumber={activeChapter.chapterNumber}
-              workedExamples={activeChapter.workedExamples}
-              reducedMotion={reducedMotion}
-            />
-          ) : (
-            <ScratchpadCanvas />
-          )}
         </div>
 
         {/* Right column: Bilingual Voice-Enabled AI Teacher */}
-        <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] flex flex-col h-[700px]">
-          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+        <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] flex flex-col h-[560px] lg:h-full lg:min-h-0">
+          <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-3 min-w-0">
               <img
                 src={GENERATED_IMAGES.teacherAvatar}
@@ -1600,7 +1611,7 @@ export function ClassroomView({
           </div>
 
           {/* Voice model selector & optional Malayalam voiceover controls */}
-          <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 space-y-2">
+          <div className="px-3.5 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 space-y-1.5 shrink-0">
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor="voice-model-select" className="text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
                 Voice
@@ -1744,14 +1755,14 @@ export function ClassroomView({
           </div>
 
           {/* Quick prompts */}
-          <div className="px-4 py-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-1.5">
+          <div className="px-3 py-1.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-1 shrink-0">
             {QUICK_COMMANDS.filter((c) => !c.ml || malayalamAllowed).map((cmd) => (
               <button
                 key={cmd.label}
                 type="button"
                 onClick={() => handleSend(cmd.text, cmd.ml)}
                 disabled={loadingChat}
-                className="px-2.5 py-1 text-xs rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-teal-50 hover:text-teal-800 dark:hover:bg-teal-950/50 transition-colors whitespace-nowrap"
+                className="px-2 py-1 text-[11px] rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-teal-50 hover:text-teal-800 dark:hover:bg-teal-950/50 transition-colors whitespace-nowrap"
               >
                 {cmd.label}
               </button>
