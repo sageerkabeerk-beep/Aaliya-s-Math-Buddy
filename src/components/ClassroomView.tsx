@@ -1,18 +1,38 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Archive,
+  BookOpenCheck,
   CheckCircle2,
   ChevronRight,
   Globe,
+  Hand,
   ImagePlus,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
+  Play,
+  RotateCcw,
   Send,
+  Sliders,
   Square,
+  Trash2,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/appwrite.ts';
+import {
+  invokeTauri,
+  isTauriDesktop,
+  listenTauriEvent,
+  loadDesktopPreferences,
+  loadLessonRecoverySnapshot,
+  matchesKeyboardShortcut,
+  saveDesktopPreferences,
+  saveLessonRecoverySnapshot,
+  type DesktopPreferences,
+} from '../lib/desktop-bridge.ts';
 import {
   cleanTextForSpeech,
   pickPreferredBrowserVoice,
@@ -23,13 +43,21 @@ import {
   GENERATED_IMAGES,
   LESSON_STEPS,
   type AiConfig,
+  type ArchivedChatRow,
   type ChatMessageRow,
+  type DoubtMeta,
+  type PausedLessonSnapshot,
+  type QuestionModeStatus,
   type StudentProgressRow,
   type TextbookChapter,
 } from '../types.ts';
 import { Classroom3D, type TeacherExpression } from './Classroom3D.tsx';
 import { VisualDemoPanel } from './VisualDemoPanel.tsx';
 import { ScratchpadCanvas } from './ScratchpadCanvas.tsx';
+import { ArchiveChatsModal, NewChatChapterModal } from './ChatArchiveModal.tsx';
+import { QuestionModePanel } from './QuestionModePanel.tsx';
+import { DesktopClassroomControlsModal } from './DesktopClassroomControlsModal.tsx';
+import { FloatingMeeraWidget } from './FloatingMeeraWidget.tsx';
 
 const VOICE_PREF_KEY = 'mathbuddy_voice_model_id_v3';
 const ML_VOICE_PREF_KEY = 'mathbuddy_ml_voice_enabled';
@@ -75,6 +103,10 @@ export function ClassroomView({
   const chProgress = progress.find((p) => p.chapterId === activeChapter.id);
   const [activeStep, setActiveStep] = useState<number>(chProgress?.currentStep || 1);
   const [messages, setMessages] = useState<ChatMessageRow[]>([]);
+  const [pendingHistory, setPendingHistory] = useState<ChatMessageRow[]>([]);
+  const [startChoicePending, setStartChoicePending] = useState<boolean>(true);
+  const [loadingHistory, setLoadingHistory] = useState<boolean>(true);
+  const [startingFresh, setStartingFresh] = useState<boolean>(false);
   const [input, setInput] = useState('');
   const [loadingChat, setLoadingChat] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -119,6 +151,36 @@ export function ClassroomView({
   } | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
+  // Archive, Clear Chat & New Chat (chapter re-study) state
+  const [newChatModalOpen, setNewChatModalOpen] = useState(false);
+  const [archiveModalOpen, setArchiveModalOpen] = useState(false);
+  const [archives, setArchives] = useState<ArchivedChatRow[]>([]);
+  const [loadingArchives, setLoadingArchives] = useState(false);
+  const [archivingChat, setArchivingChat] = useState(false);
+  const [archiveError, setArchiveError] = useState('');
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [clearingChat, setClearingChat] = useState(false);
+  const [restartingChapter, setRestartingChapter] = useState(false);
+
+  // Smart Raise Hand, Voice Interruption & Dedicated Question Mode state
+  const [questionModeActive, setQuestionModeActive] = useState(false);
+  const [questionStatus, setQuestionStatus] = useState<QuestionModeStatus>('waiting_permission');
+  const [pausedLesson, setPausedLesson] = useState<PausedLessonSnapshot | null>(null);
+  const [recognizedSpeech, setRecognizedSpeech] = useState('');
+  const [interimSpeech, setInterimSpeech] = useState('');
+  const [manualQuestion, setManualQuestion] = useState('');
+  const [micPermissionError, setMicPermissionError] = useState('');
+  const [micLevel, setMicLevel] = useState(0);
+  const [teacherSpeechUiLevel, setTeacherSpeechUiLevel] = useState(0);
+  const [previousDoubts, setPreviousDoubts] = useState<string[]>([]);
+  const [doubtAttemptCount, setDoubtAttemptCount] = useState(0);
+  const [lastDoubtAnswer, setLastDoubtAnswer] = useState('');
+  const [lastDoubtConcept, setLastDoubtConcept] = useState('');
+  const [handsFreeInterrupt, setHandsFreeInterrupt] = useState(false);
+  const [desktopControlsOpen, setDesktopControlsOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [desktopPrefs, setDesktopPrefs] = useState<DesktopPreferences>(() => loadDesktopPreferences());
+
   // Real-time audio playback & AnalyserNode lip-sync refs
   const [audioBlocked, setAudioBlocked] = useState(false);
   const speechLevelRef = useRef<number>(0);
@@ -131,7 +193,6 @@ export function ClassroomView({
   const rafMeterRef = useRef<number>(0);
   const speakTokenRef = useRef<number>(0);
   const streamAbortRef = useRef<AbortController | null>(null);
-  const autoStartedChapterRef = useRef<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const clientTtsCacheRef = useRef<Map<string, string>>(new Map());
@@ -141,6 +202,30 @@ export function ClassroomView({
   voiceEnabledRef.current = voiceEnabled;
   const selectedVoiceIdRef = useRef<string>(selectedVoiceId);
   selectedVoiceIdRef.current = selectedVoiceId;
+  const isSpeakingRef = useRef<boolean>(isSpeaking);
+  isSpeakingRef.current = isSpeaking;
+  const lastSpokeEndedAtRef = useRef<number>(0);
+  const questionModeActiveRef = useRef<boolean>(questionModeActive);
+  questionModeActiveRef.current = questionModeActive;
+  const questionStartedAtRef = useRef<number>(0);
+  const doubtLoggedRef = useRef<boolean>(false);
+  const activeSpeechInfoRef = useRef<{
+    fullText: string;
+    chunks: string[];
+    currentChunkIndex: number;
+    startedAtMs: number;
+    estimatedDurationMs: number;
+  }>({
+    fullText: '',
+    chunks: [],
+    currentChunkIndex: 0,
+    startedAtMs: 0,
+    estimatedDurationMs: 0,
+  });
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micRafRef = useRef<number>(0);
+  const micVoiceHoldMsRef = useRef<number>(0);
+  const questionRecRef = useRef<{ stop: () => void } | null>(null);
 
   // Sync default voice model if user has no local override yet
   useEffect(() => {
@@ -184,6 +269,7 @@ export function ClassroomView({
     speakTokenRef.current += 1;
     cancelAnimationFrame(rafMeterRef.current);
     speechLevelRef.current = 0;
+    lastSpokeEndedAtRef.current = Date.now();
     if (ttsAbortRef.current) {
       try {
         ttsAbortRef.current.abort();
@@ -317,6 +403,7 @@ export function ClassroomView({
 
   useEffect(() => {
     stopSpeaking();
+    stopQuestionListening();
     streamAbortRef.current?.abort();
     stickToBottomRef.current = true;
     // Auto-activate teacher voice whenever a class/chapter starts
@@ -324,15 +411,29 @@ export function ClassroomView({
     voiceEnabledRef.current = true;
     setAudioBlocked(false);
     pendingSpeakRef.current = null;
+    setQuestionModeActive(false);
+    setPausedLesson(null);
+    setConfirmClearOpen(false);
 
     const p = progress.find((item) => item.chapterId === activeChapter.id);
-    const initialStep = p?.currentStep || 1;
+    const recovered = loadLessonRecoverySnapshot(activeChapter.id);
+    const initialStep = recovered?.lessonStep || p?.currentStep || 1;
     setActiveStep(initialStep);
-    setBlackboardLines([
-      `Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`,
-      `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
-      ...(activeChapter.workedExamples[0]?.steps.slice(0, 3) ?? activeChapter.learningObjectives.slice(0, 2)),
-    ]);
+    setMessages([]);
+    setPendingHistory([]);
+    setStartChoicePending(true);
+    setLoadingHistory(true);
+    setStartingFresh(false);
+    setBlackboardLines(
+      recovered?.blackboardLines?.length
+        ? recovered.blackboardLines
+        : [
+            `Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`,
+            `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
+            ...(activeChapter.workedExamples[0]?.steps.slice(0, 3) ??
+              activeChapter.learningObjectives.slice(0, 2)),
+          ],
+    );
     setExpression('welcoming');
     setErrorMsg('');
 
@@ -349,45 +450,13 @@ export function ClassroomView({
         const data = res.ok ? await res.json() : { messages: [] };
         if (cancelled) return;
 
-        if (Array.isArray(data.messages) && data.messages.length > 0) {
-          setMessages(data.messages);
-          const lastAssistant = [...data.messages].reverse().find((m: ChatMessageRow) => m.role === 'assistant');
-          if (lastAssistant?.blackboardSteps?.length) {
-            setBlackboardLines(lastAssistant.blackboardSteps);
-          }
-          if (autoStartedChapterRef.current !== activeChapter.id) {
-            autoStartedChapterRef.current = activeChapter.id;
-            if (voiceEnabledRef.current) {
-              const welcomeBack = `Welcome back, ${studentName}! Ready to continue Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}? Let's pick up right where we left off!`;
-              void speakText(welcomeBack, 'en-IN', undefined);
-            }
-          }
-        } else {
-          // Brand-new chapter: greet and automatically start teaching Step 1 live!
-          setMessages([]);
-          if (autoStartedChapterRef.current !== activeChapter.id) {
-            autoStartedChapterRef.current = activeChapter.id;
-            const openingPrompt = `Greet ${studentName} warmly, welcome them to Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}), immediately teach the first key concept simply using one relatable Indian daily-life example (₹, Kerala/school/home), write 2–3 crisp points for the blackboard, and finish with one friendly warm-up question to begin!`;
-            await streamTutorTurn({
-              chapter: activeChapter,
-              message: openingPrompt,
-              forceMalayalam: false,
-              lessonStep: initialStep,
-              isAutoStart: true,
-              signal: controller.signal,
-            });
-          }
-        }
+        const loaded: ChatMessageRow[] = Array.isArray(data.messages) ? data.messages : [];
+        setPendingHistory(loaded);
       } catch (err) {
         if ((err as { name?: string })?.name === 'AbortError' || cancelled) return;
-        setMessages([
-          {
-            role: 'assistant',
-            messageEn: `Hello ${studentName}! Welcome to Chapter ${activeChapter.chapterNumber}: ${activeChapter.title} (Pages ${activeChapter.startPage}–${activeChapter.endPage}). ${activeChapter.summary} Let's start with Step 1!`,
-            messageMl: activeChapter.malayalamSummary,
-            blackboardSteps: activeChapter.learningObjectives.slice(0, 3),
-          },
-        ]);
+        setPendingHistory([]);
+      } finally {
+        if (!cancelled) setLoadingHistory(false);
       }
     })();
 
@@ -397,6 +466,90 @@ export function ClassroomView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChapter.id]);
+
+  const handleStartFromBeginning = async () => {
+    primeAudio();
+    stopSpeaking();
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    setStartingFresh(true);
+    setErrorMsg('');
+    setActiveStep(1);
+    setMessages([]);
+    setPendingHistory([]);
+    setStartChoicePending(false);
+    stickToBottomRef.current = true;
+    saveLessonRecoverySnapshot(null);
+    setBlackboardLines([
+      `Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`,
+      `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
+      ...(activeChapter.workedExamples[0]?.steps.slice(0, 3) ?? activeChapter.learningObjectives.slice(0, 2)),
+    ]);
+
+    try {
+      await authFetch(`/api/chat/${activeChapter.id}`, {
+        method: 'DELETE',
+        signal: controller.signal,
+      });
+      onProgressUpdated();
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setStartingFresh(false);
+        return;
+      }
+    } finally {
+      setStartingFresh(false);
+    }
+
+    const openingPrompt = `Greet ${studentName} warmly, welcome them to Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}), immediately teach the first key concept simply using one relatable Indian daily-life example (₹, Kerala/school/home), write 2–3 crisp points for the blackboard, and finish with one friendly warm-up question to begin!`;
+    await streamTutorTurn({
+      chapter: activeChapter,
+      message: openingPrompt,
+      forceMalayalam: false,
+      lessonStep: 1,
+      isAutoStart: true,
+      signal: controller.signal,
+    });
+  };
+
+  const handleContinueWhereLeftOff = async () => {
+    primeAudio();
+    stopSpeaking();
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    const savedStep = chProgress?.currentStep || 1;
+    setActiveStep(savedStep);
+    setStartChoicePending(false);
+    stickToBottomRef.current = true;
+
+    if (pendingHistory.length > 0) {
+      setMessages(pendingHistory);
+      const lastAssistant = [...pendingHistory].reverse().find((m) => m.role === 'assistant');
+      if (lastAssistant?.blackboardSteps?.length) {
+        setBlackboardLines(lastAssistant.blackboardSteps);
+      }
+      requestAnimationFrame(() => scrollChatToBottom(true));
+      if (voiceEnabledRef.current) {
+        const welcomeBack = `Welcome back, ${studentName}! Let's continue Chapter ${activeChapter.chapterNumber}: ${activeChapter.title} from Step ${savedStep}.`;
+        void speakText(welcomeBack, 'en-IN', undefined);
+      }
+      return;
+    }
+
+    const continuePrompt = `Welcome ${studentName} back to Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" at Step ${savedStep} of 10 (${LESSON_STEPS.find((s) => s.step === savedStep)?.label ?? 'Lesson'}). Give a brief warm recap and teach the next concept with a simple Indian example and one question!`;
+    await streamTutorTurn({
+      chapter: activeChapter,
+      message: continuePrompt,
+      forceMalayalam: false,
+      lessonStep: savedStep,
+      isAutoStart: true,
+      signal: controller.signal,
+    });
+  };
 
   const waitForBrowserVoices = (): Promise<SpeechSynthesisVoice[]> =>
     new Promise((resolve) => {
@@ -497,8 +650,10 @@ export function ClassroomView({
     };
 
     try {
-      for (const chunk of chunks) {
+      for (let idx = 0; idx < chunks.length; idx++) {
+        const chunk = chunks[idx]!;
         if (speakTokenRef.current !== token) break;
+        activeSpeechInfoRef.current.currentChunkIndex = idx;
         await new Promise<void>((resolve) => {
           const utter = new SpeechSynthesisUtterance(chunk);
           utter.lang = preferred?.lang || lang;
@@ -1065,6 +1220,14 @@ export function ClassroomView({
   ): Promise<void> => {
     const cleaned = text.trim();
     if (!cleaned || speakTokenRef.current !== token) return;
+    const chunks = splitIntoSpeechChunks(cleanTextForSpeech(cleaned, lang) || cleaned, 160);
+    activeSpeechInfoRef.current = {
+      fullText: cleaned,
+      chunks,
+      currentChunkIndex: 0,
+      startedAtMs: Date.now(),
+      estimatedDurationMs: Math.max(2500, cleaned.length * 62),
+    };
     const model = resolveVoiceModel(selectedVoiceIdRef.current);
 
     if (model.engine === 'browser') {
@@ -1157,21 +1320,713 @@ export function ClassroomView({
     void speakText(sample, 'en-IN', mlSample, true);
   };
 
+  // Sync speaker output device (HTMLAudioElement setSinkId where supported by desktop Chromium/WebView2)
+  useEffect(() => {
+    const el = htmlAudioRef.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (el?.setSinkId && desktopPrefs.speakerDeviceId) {
+      el.setSinkId(desktopPrefs.speakerDeviceId).catch(() => {});
+    }
+  }, [desktopPrefs.speakerDeviceId]);
+
+  // Smooth live meter sampling for Question Mode waveform when teacher speaks
+  useEffect(() => {
+    if (!questionModeActive || (!isSpeaking && questionStatus !== 'answering' && questionStatus !== 'acknowledging')) {
+      setTeacherSpeechUiLevel(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setTeacherSpeechUiLevel(speechLevelRef.current);
+    }, 60);
+    return () => window.clearInterval(timer);
+  }, [questionModeActive, isSpeaking, questionStatus]);
+
+  // Desktop Fullscreen listener
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const updateDesktopPrefs = (next: DesktopPreferences) => {
+    setDesktopPrefs(next);
+    saveDesktopPreferences(next);
+  };
+
+  const toggleFullscreen = () => {
+    if (isTauriDesktop()) {
+      void invokeTauri('toggle_fullscreen');
+    }
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  const stopMicStream = () => {
+    cancelAnimationFrame(micRafRef.current);
+    micRafRef.current = 0;
+    micVoiceHoldMsRef.current = 0;
+    setMicLevel(0);
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      micStreamRef.current = null;
+    }
+  };
+
+  const stopQuestionListening = () => {
+    if (questionRecRef.current) {
+      try {
+        questionRecRef.current.stop();
+      } catch {
+        // ignore
+      }
+      questionRecRef.current = null;
+    }
+    if (!handsFreeInterrupt) {
+      stopMicStream();
+    }
+  };
+
+  const startMicMonitor = async (enableHandsFreeBargeIn: boolean) => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setMicPermissionError('Microphone access is not available in this browser.');
+      return false;
+    }
+    try {
+      stopMicStream();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(desktopPrefs.micDeviceId ? { deviceId: { ideal: desktopPrefs.micDeviceId } } : {}),
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      micStreamRef.current = stream;
+      setMicPermissionError('');
+
+      const AudioContextCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!audioCtxRef.current && AudioContextCtor) {
+        audioCtxRef.current = new AudioContextCtor();
+      }
+      const ctx = audioCtxRef.current;
+      if (!ctx) return true;
+      if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.7;
+      src.connect(analyser); // Never connect mic source to ctx.destination (prevents feedback loop)
+      const buf = new Uint8Array(analyser.frequencyBinCount);
+      let lastTick = performance.now();
+
+      const tick = (now: number) => {
+        if (!micStreamRef.current) return;
+        const dt = Math.max(0, now - lastTick);
+        lastTick = now;
+        analyser.getByteTimeDomainData(buf);
+        let sumSq = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const norm = (buf[i]! - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.min(1, Math.sqrt(sumSq / buf.length) * 3.5);
+        setMicLevel(rms);
+
+        // Echo-safe hands-free voice interruption (only when explicitly enabled by user)
+        if (
+          enableHandsFreeBargeIn &&
+          !questionModeActiveRef.current &&
+          Date.now() - lastSpokeEndedAtRef.current > 320
+        ) {
+          // Require stronger near-field energy while teacher audio is active to ignore room echo
+          const threshold = isSpeakingRef.current ? 0.24 : 0.14;
+          if (rms >= threshold) {
+            micVoiceHoldMsRef.current += dt;
+            if (micVoiceHoldMsRef.current >= 280) {
+              micVoiceHoldMsRef.current = 0;
+              void handleRaiseHand();
+              return;
+            }
+          } else {
+            micVoiceHoldMsRef.current = Math.max(0, micVoiceHoldMsRef.current - dt * 1.5);
+          }
+        }
+        micRafRef.current = requestAnimationFrame(tick);
+      };
+      micRafRef.current = requestAnimationFrame(tick);
+      return true;
+    } catch {
+      setMicPermissionError(
+        'Microphone permission was denied or blocked. You can still type your question below.',
+      );
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopMicStream();
+      if (questionRecRef.current) {
+        try {
+          questionRecRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
+  const handleToggleHandsFreeInterrupt = async () => {
+    if (handsFreeInterrupt) {
+      setHandsFreeInterrupt(false);
+      if (!questionModeActive) stopMicStream();
+      return;
+    }
+    const ok = await startMicMonitor(true);
+    if (ok) {
+      setHandsFreeInterrupt(true);
+    }
+  };
+
+  const buildPausedSnapshot = (): PausedLessonSnapshot => {
+    const info = activeSpeechInfoRef.current;
+    const chunks = info.chunks.length > 0 ? info.chunks : [];
+    let pausedIdx = info.currentChunkIndex;
+    if (chunks.length > 1 && info.estimatedDurationMs > 0 && info.startedAtMs > 0) {
+      const elapsedRatio = Math.min(
+        0.95,
+        Math.max(0, (Date.now() - info.startedAtMs) / info.estimatedDurationMs),
+      );
+      const timeIdx = Math.floor(elapsedRatio * chunks.length);
+      pausedIdx = Math.max(pausedIdx, timeIdx);
+    }
+    pausedIdx = Math.min(Math.max(0, pausedIdx), Math.max(0, chunks.length - 1));
+    const remainingSpeechText = chunks.slice(pausedIdx).join(' ').trim();
+    const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
+    const lastText = lastAssistant?.messageEn || info.fullText || '';
+    const questionMatch = lastText.match(/[^.!?\n]+\?$/);
+    const unfinishedQuestion = questionMatch ? questionMatch[0].trim() : '';
+
+    return {
+      grade: 'Grade 5',
+      subject: 'Mathematics',
+      chapterId: activeChapter.id,
+      chapterNumber: activeChapter.chapterNumber,
+      chapterTitle: activeChapter.title,
+      topic: LESSON_STEPS.find((s) => s.step === activeStep)?.label ?? activeChapter.title,
+      lessonStep: activeStep,
+      learningObjective: activeChapter.learningObjectives[0] ?? activeChapter.summary,
+      currentExplanation: lastText,
+      spokenChunks: chunks,
+      pausedChunkIndex: pausedIdx,
+      remainingSpeechText,
+      blackboardLines: [...blackboardLines],
+      unfinishedQuestion,
+      progressPct: chProgress?.completionPct ?? Math.round((activeStep / 10) * 100),
+    };
+  };
+
+  const startQuestionListening = async () => {
+    // Ensure teacher stops speaking completely BEFORE mic listens (no self-triggering)
+    stopSpeaking();
+    setMicPermissionError('');
+    setInterimSpeech('');
+    setQuestionStatus('listening');
+
+    const SpeechRec =
+      (window as unknown as Record<string, new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: (e: {
+          results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal?: boolean }>;
+        }) => void;
+        onerror: (e: { error?: string }) => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      }>)['SpeechRecognition'] ||
+      (window as unknown as Record<string, new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: (e: {
+          results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal?: boolean }>;
+        }) => void;
+        onerror: (e: { error?: string }) => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      }>)['webkitSpeechRecognition'];
+
+    const micOk = await startMicMonitor(false);
+    if (!micOk) {
+      setQuestionStatus('completed');
+      return;
+    }
+
+    if (!SpeechRec) {
+      setMicPermissionError(
+        'Voice-to-text is not supported in this browser. Type your question below.',
+      );
+      setQuestionStatus('completed');
+      return;
+    }
+
+    try {
+      if (questionRecRef.current) {
+        questionRecRef.current.stop();
+        questionRecRef.current = null;
+      }
+      const rec = new SpeechRec();
+      rec.lang = showMalayalam ? 'ml-IN' : 'en-IN';
+      rec.interimResults = true;
+      rec.continuous = false;
+
+      let submitted = false;
+      rec.onresult = (event) => {
+        let finalStr = '';
+        let interimStr = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const res = event.results[i];
+          const text = res?.[0]?.transcript ?? '';
+          if (res?.isFinal) finalStr += text;
+          else interimStr += text;
+        }
+        if (interimStr) setInterimSpeech(interimStr.trim());
+        if (finalStr.trim() && !submitted) {
+          const clean = finalStr.trim();
+          // Ignore short background cough/noise pops (< 2 chars)
+          if (clean.length < 2) return;
+          submitted = true;
+          setRecognizedSpeech(clean);
+          setInterimSpeech('');
+          try {
+            rec.stop();
+          } catch {
+            // ignore
+          }
+          void submitQuestionTurn(clean, 'doubt');
+        }
+      };
+      rec.onerror = (evt) => {
+        if (evt?.error === 'not-allowed' || evt?.error === 'service-not-allowed') {
+          setMicPermissionError(
+            'Microphone access was denied. Allow mic access or type your question below.',
+          );
+        } else if (evt?.error && evt.error !== 'no-speech' && evt.error !== 'aborted') {
+          setMicPermissionError('Could not hear clearly. Try Speak again or type your question below.');
+        }
+        setQuestionStatus((prev) => (prev === 'listening' ? 'completed' : prev));
+      };
+      rec.onend = () => {
+        questionRecRef.current = null;
+        if (!submitted) {
+          setQuestionStatus((prev) => (prev === 'listening' ? 'completed' : prev));
+        }
+      };
+      questionRecRef.current = rec;
+      rec.start();
+    } catch {
+      setMicPermissionError('Unable to start speech recognition. Please type your question below.');
+      setQuestionStatus('completed');
+    }
+  };
+
+  const handleRaiseHand = async () => {
+    primeAudio();
+    setStartChoicePending(false);
+    const snapshot = buildPausedSnapshot();
+    stopSpeaking();
+    streamAbortRef.current?.abort();
+
+    setPausedLesson(snapshot);
+    saveLessonRecoverySnapshot(snapshot);
+    setQuestionModeActive(true);
+    setQuestionStatus('acknowledging');
+    setRecognizedSpeech('');
+    setInterimSpeech('');
+    setMicPermissionError('');
+    setPreviousDoubts([]);
+    setDoubtAttemptCount(0);
+    setLastDoubtAnswer('');
+    setLastDoubtConcept(snapshot.topic);
+    questionStartedAtRef.current = Date.now();
+    doubtLoggedRef.current = false;
+    setExpression('encouraging');
+
+    const ackLine = `Yes, ${studentName}! I am listening. What would you like to ask?`;
+    if (voiceEnabledRef.current) {
+      await speakText(ackLine, 'en-IN', undefined, true);
+    }
+    if (questionModeActiveRef.current) {
+      await startQuestionListening();
+    }
+  };
+
+  const submitQuestionTurn = async (
+    questionText: string,
+    intentHint: 'doubt' | 'repeat' | 'example' | 'homework' | 'confirm_understood' | 'resume' = 'doubt',
+    forceMalayalam = false,
+  ) => {
+    const clean = questionText.trim();
+    if (!clean || loadingChat) return;
+    stopQuestionListening();
+    setManualQuestion('');
+    setRecognizedSpeech(clean);
+    setQuestionStatus('processing');
+
+    const nextAttempt = doubtAttemptCount + 1;
+    const nextDoubts = [...previousDoubts, clean].slice(-10);
+    setDoubtAttemptCount(nextAttempt);
+    setPreviousDoubts(nextDoubts);
+    stickToBottomRef.current = true;
+
+    const replyData = await streamTutorTurn({
+      chapter: activeChapter,
+      message: clean,
+      forceMalayalam,
+      lessonStep: pausedLesson?.lessonStep ?? activeStep,
+      questionMode: {
+        active: true,
+        pausedExplanation: pausedLesson?.currentExplanation ?? '',
+        pausedTopic: pausedLesson?.topic ?? activeChapter.title,
+        pausedStep: pausedLesson?.lessonStep ?? activeStep,
+        previousDoubts: nextDoubts,
+        attemptCount: nextAttempt,
+        intentHint,
+      },
+      onSpeechStart: () => {
+        if (questionModeActiveRef.current) setQuestionStatus('answering');
+      },
+      onSpeechEnd: () => {
+        if (questionModeActiveRef.current) {
+          setQuestionStatus(
+            intentHint === 'confirm_understood' ? 'ready_to_resume' : 'completed',
+          );
+        }
+      },
+    });
+
+    if (replyData) {
+      const fullAns = replyData.followUpQuestion
+        ? `${replyData.replyEn}\n\n${replyData.followUpQuestion}`
+        : replyData.replyEn;
+      setLastDoubtAnswer(fullAns);
+      if (replyData.doubtMeta?.confusedConcept) {
+        setLastDoubtConcept(replyData.doubtMeta.confusedConcept);
+      }
+      if (!voiceEnabledRef.current && questionModeActiveRef.current) {
+        setQuestionStatus(
+          replyData.doubtMeta?.suggestedCheck === 'ready_to_resume' ||
+            intentHint === 'confirm_understood'
+            ? 'ready_to_resume'
+            : 'completed',
+        );
+      }
+    } else if (questionModeActiveRef.current) {
+      setQuestionStatus('completed');
+    }
+  };
+
+  const logDoubtResolution = (understood: boolean) => {
+    if (doubtLoggedRef.current || previousDoubts.length === 0) return;
+    doubtLoggedRef.current = true;
+    const secs = questionStartedAtRef.current
+      ? Math.max(1, Math.round((Date.now() - questionStartedAtRef.current) / 1000))
+      : 0;
+    void authFetch('/api/analytics/doubt', {
+      method: 'POST',
+      body: JSON.stringify({
+        chapterId: activeChapter.id,
+        concept: lastDoubtConcept || pausedLesson?.topic || activeChapter.title,
+        resolutionSeconds: secs,
+        understood,
+        repeatCount: Math.max(1, doubtAttemptCount),
+      }),
+    }).catch(() => {});
+  };
+
+  const handleRepeatExplanation = () => {
+    primeAudio();
+    const toRepeat =
+      lastDoubtAnswer ||
+      pausedLesson?.currentExplanation ||
+      `We are learning Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}.`;
+    setQuestionStatus('answering');
+    void speakText(toRepeat, 'en-IN', undefined, true).then(() => {
+      if (questionModeActiveRef.current) setQuestionStatus('completed');
+    });
+  };
+
+  const handleEndQuestion = () => {
+    stopQuestionListening();
+    stopSpeaking();
+    logDoubtResolution(true);
+    setQuestionStatus('ready_to_resume');
+    if (voiceEnabledRef.current) {
+      void speakText('Are you ready to continue our lesson?', 'en-IN', undefined);
+    }
+  };
+
+  const handleResumeLesson = () => {
+    primeAudio();
+    stopQuestionListening();
+    stopSpeaking();
+    logDoubtResolution(true);
+
+    const snapshot = pausedLesson;
+    setQuestionModeActive(false);
+    setPausedLesson(null);
+    saveLessonRecoverySnapshot(null);
+    setExpression('pointing');
+
+    if (snapshot) {
+      setActiveStep(snapshot.lessonStep);
+      if (snapshot.blackboardLines.length > 0) {
+        setBlackboardLines(snapshot.blackboardLines);
+      }
+      if (voiceEnabledRef.current) {
+        const resumeLine = snapshot.remainingSpeechText
+          ? `Great! Let's continue right from where we paused. ${snapshot.remainingSpeechText}`
+          : `Welcome back, ${studentName}! Continuing Step ${snapshot.lessonStep}: ${snapshot.unfinishedQuestion || snapshot.topic}.`;
+        void speakText(resumeLine, 'en-IN', undefined, true);
+      }
+    }
+  };
+
+  // Global keyboard shortcuts (Ctrl+Shift+H Raise Hand, Ctrl+Shift+M Toggle Floating Meera, Ctrl+Shift+L Fullscreen)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (matchesKeyboardShortcut(e, desktopPrefs.shortcuts.raiseHand)) {
+        e.preventDefault();
+        if (!startChoicePending && !questionModeActive) void handleRaiseHand();
+      } else if (matchesKeyboardShortcut(e, desktopPrefs.shortcuts.toggleAssistant)) {
+        e.preventDefault();
+        updateDesktopPrefs({
+          ...desktopPrefs,
+          floatingAssistantVisible: !desktopPrefs.floatingAssistantVisible,
+        });
+      } else if (matchesKeyboardShortcut(e, desktopPrefs.shortcuts.toggleClassroom)) {
+        e.preventDefault();
+        toggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    let unlistenRaise: (() => void) | null = null;
+    void listenTauriEvent('desktop-raise-hand', () => {
+      if (!questionModeActiveRef.current) void handleRaiseHand();
+    }).then((fn) => {
+      unlistenRaise = fn;
+    });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      unlistenRaise?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desktopPrefs, startChoicePending, questionModeActive]);
+
+  // Archive / Clear Chat / New Chat (select chapter to re-study) handlers
+  const loadArchives = async () => {
+    setLoadingArchives(true);
+    setArchiveError('');
+    try {
+      const res = await authFetch('/api/chat/archives');
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not load archived chats.');
+      setArchives(Array.isArray(data.archives) ? data.archives : []);
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Unable to load archives.');
+    } finally {
+      setLoadingArchives(false);
+    }
+  };
+
+  const handleOpenArchiveModal = () => {
+    setArchiveModalOpen(true);
+    void loadArchives();
+  };
+
+  const handleArchiveCurrentChat = async () => {
+    setArchivingChat(true);
+    setArchiveError('');
+    try {
+      const res = await authFetch(`/api/chat/${activeChapter.id}/archive`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not archive chat.');
+      if (data.archived) {
+        setArchives((prev) => [data.archived, ...prev]);
+      }
+      stopSpeaking();
+      setMessages([]);
+      setPendingHistory([]);
+      setStartChoicePending(true);
+      setQuestionModeActive(false);
+      setPausedLesson(null);
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Archive failed.');
+    } finally {
+      setArchivingChat(false);
+    }
+  };
+
+  const handleRestoreArchive = async (arch: ArchivedChatRow) => {
+    setArchiveError('');
+    try {
+      const res = await authFetch(`/api/chat/archives/${arch.id}/restore`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not restore archived chat.');
+      setArchiveModalOpen(false);
+      const targetChapter = chapters.find((c) => c.id === data.chapterId);
+      if (targetChapter && targetChapter.id !== activeChapter.id) {
+        onSelectChapter(targetChapter);
+      } else {
+        setMessages(Array.isArray(data.messages) ? data.messages : arch.messages);
+        setActiveStep(Number(data.step || arch.step || 1));
+        setStartChoicePending(false);
+        setQuestionModeActive(false);
+        requestAnimationFrame(() => scrollChatToBottom(true));
+      }
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Could not restore archive.');
+    }
+  };
+
+  const handleDeleteArchive = async (archiveId: string) => {
+    setArchiveError('');
+    try {
+      const res = await authFetch(`/api/chat/archives/${archiveId}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        setArchives((prev) => prev.filter((a) => a.id !== archiveId));
+      }
+    } catch {
+      setArchiveError('Unable to delete archive right now.');
+    }
+  };
+
+  const handleConfirmClearChat = async () => {
+    setClearingChat(true);
+    setConfirmClearOpen(false);
+    stopSpeaking();
+    stopQuestionListening();
+    streamAbortRef.current?.abort();
+    try {
+      await authFetch(`/api/chat/${activeChapter.id}?resetStep=false`, {
+        method: 'DELETE',
+      });
+    } catch {
+      // clear UI even if network hiccups
+    } finally {
+      setClearingChat(false);
+    }
+    setMessages([]);
+    setPendingHistory([]);
+    setQuestionModeActive(false);
+    setPausedLesson(null);
+    saveLessonRecoverySnapshot(null);
+    setStartChoicePending(true);
+  };
+
+  const handleSelectChapterToRestudy = async (chapter: TextbookChapter) => {
+    setRestartingChapter(true);
+    setNewChatModalOpen(false);
+    primeAudio();
+    stopSpeaking();
+    stopQuestionListening();
+    streamAbortRef.current?.abort();
+
+    try {
+      await authFetch(`/api/chat/${chapter.id}`, { method: 'DELETE' });
+      onProgressUpdated();
+    } catch {
+      // continue smoothly
+    } finally {
+      setRestartingChapter(false);
+    }
+
+    if (chapter.id !== activeChapter.id) {
+      onSelectChapter(chapter);
+      return;
+    }
+
+    // Re-studying current chapter directly from Step 1
+    setActiveStep(1);
+    setMessages([]);
+    setPendingHistory([]);
+    setStartChoicePending(false);
+    setQuestionModeActive(false);
+    setPausedLesson(null);
+    saveLessonRecoverySnapshot(null);
+    stickToBottomRef.current = true;
+    setBlackboardLines([
+      `Ch. ${chapter.chapterNumber}: ${chapter.title}`,
+      `Pages ${chapter.startPage}–${chapter.endPage}`,
+      ...(chapter.workedExamples[0]?.steps.slice(0, 3) ?? chapter.learningObjectives.slice(0, 2)),
+    ]);
+
+    const openingPrompt = `Greet ${studentName} warmly, welcome them to re-study Chapter ${chapter.chapterNumber}: "${chapter.title}" (Pages ${chapter.startPage}–${chapter.endPage}) from the beginning, teach Step 1 with a fresh simple Indian example, write 2–3 points on the blackboard, and ask one warm-up question!`;
+    await streamTutorTurn({
+      chapter,
+      message: openingPrompt,
+      forceMalayalam: false,
+      lessonStep: 1,
+      isAutoStart: true,
+    });
+  };
+
   const streamTutorTurn = async (params: {
     chapter: TextbookChapter;
     message: string;
     forceMalayalam: boolean;
     lessonStep: number;
     isAutoStart?: boolean;
+    questionMode?: {
+      active: boolean;
+      pausedExplanation?: string;
+      pausedTopic?: string;
+      pausedStep?: number;
+      previousDoubts?: string[];
+      attemptCount?: number;
+      intentHint?: 'doubt' | 'repeat' | 'example' | 'homework' | 'confirm_understood' | 'resume';
+    };
+    onSpeechStart?: () => void;
+    onSpeechEnd?: () => void;
     photo?: { base64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; name: string } | null;
     signal?: AbortSignal;
-  }) => {
+  }): Promise<{
+    replyEn: string;
+    replyMl?: string;
+    blackboardSteps?: string[];
+    followUpQuestion?: string;
+    expression?: string;
+    doubtMeta?: DoubtMeta;
+  } | null> => {
     const {
       chapter,
       message,
       forceMalayalam,
       lessonStep,
       isAutoStart = false,
+      questionMode,
+      onSpeechStart,
+      onSpeechEnd,
       photo = null,
       signal,
     } = params;
@@ -1200,15 +2055,33 @@ export function ClassroomView({
       setMessages((prev) => [...prev, userTurn, placeholderTurn]);
     }
 
+    let resolvedResult: {
+      replyEn: string;
+      replyMl?: string;
+      blackboardSteps?: string[];
+      followUpQuestion?: string;
+      expression?: string;
+      doubtMeta?: DoubtMeta;
+    } | null = null;
+
     const applyFinalReply = (data: {
       replyEn?: string;
       replyMl?: string;
       blackboardSteps?: string[];
       followUpQuestion?: string;
       expression?: string;
+      doubtMeta?: DoubtMeta;
     }) => {
       const replyEn = data.replyEn ?? '';
       const fullReply = data.followUpQuestion ? `${replyEn}\n\n${data.followUpQuestion}` : replyEn;
+      resolvedResult = {
+        replyEn,
+        replyMl: data.replyMl,
+        blackboardSteps: data.blackboardSteps,
+        followUpQuestion: data.followUpQuestion,
+        expression: data.expression,
+        doubtMeta: data.doubtMeta,
+      };
       setMessages((prev) =>
         prev.map((m) =>
           m.id === streamId
@@ -1227,7 +2100,10 @@ export function ClassroomView({
       if (data.replyMl) setShowMalayalam(true);
       setExpression((data.expression as TeacherExpression) || 'pointing');
       if (fullReply && voiceEnabledRef.current) {
-        void speakText(fullReply, 'en-IN', data.replyMl);
+        onSpeechStart?.();
+        void speakText(fullReply, 'en-IN', data.replyMl).finally(() => {
+          onSpeechEnd?.();
+        });
       }
     };
 
@@ -1241,6 +2117,7 @@ export function ClassroomView({
           requestMalayalam: forceMalayalam,
           lessonStep,
           isAutoStart,
+          ...(questionMode ? { questionMode } : {}),
           ...(photo
             ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
             : {}),
@@ -1257,6 +2134,7 @@ export function ClassroomView({
             message,
             requestMalayalam: forceMalayalam,
             lessonStep,
+            ...(questionMode ? { questionMode } : {}),
             ...(photo
               ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
               : {}),
@@ -1267,7 +2145,7 @@ export function ClassroomView({
           throw new Error(data.error || 'Could not reach your teacher right now.');
         }
         applyFinalReply(data);
-        return;
+        return resolvedResult;
       }
 
       const reader = res.body.getReader();
@@ -1312,8 +2190,9 @@ export function ClassroomView({
       if (!receivedDone && streamedText.trim()) {
         applyFinalReply({ replyEn: streamedText.trim() });
       }
+      return resolvedResult;
     } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') return;
+      if ((err as { name?: string })?.name === 'AbortError') return null;
       if (isAutoStart) {
         // Friendly offline/fallback lesson intro so chapter still greets & teaches immediately
         const fallbackIntro = `Hello ${studentName}! Welcome to Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.learningObjectives[0] ? `Today we will learn to ${chapter.learningObjectives[0].toLowerCase()}.` : ''} Look at the interactive visual demo on the left to get started!`;
@@ -1323,10 +2202,12 @@ export function ClassroomView({
           blackboardSteps: chapter.learningObjectives.slice(0, 3),
           expression: 'welcoming',
         });
+        return resolvedResult;
       } else {
         setMessages((prev) => prev.filter((m) => m.id !== streamId || m.messageEn.length > 0));
         setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
         setExpression('encouraging');
+        return null;
       }
     } finally {
       setLoadingChat(false);
@@ -1368,6 +2249,7 @@ export function ClassroomView({
     if (!text || loadingChat) return;
     setInput('');
     setAttachedPhoto(null);
+    setStartChoicePending(false);
     stickToBottomRef.current = true;
     primeAudio();
     await streamTutorTurn({
@@ -1478,10 +2360,27 @@ export function ClassroomView({
           </select>
           <button
             type="button"
+            onClick={() => setDesktopControlsOpen(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            Audio &amp; Shortcuts
+          </button>
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            aria-label={isFullscreen ? 'Exit fullscreen classroom' : 'Enter fullscreen classroom'}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+          </button>
+          <button
+            type="button"
             onClick={onToggleReducedMotion}
             className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
-            {reducedMotion ? 'Motion: Reduced' : 'Motion: Standard'}
+            {reducedMotion || desktopPrefs.lowPerfGraphics ? 'Motion: Reduced' : 'Motion: Standard'}
           </button>
           <button
             type="button"
@@ -1533,7 +2432,7 @@ export function ClassroomView({
             expression={expression}
             isSpeaking={isSpeaking}
             visualMode={activeChapter.visualMode}
-            reducedMotion={reducedMotion}
+            reducedMotion={reducedMotion || desktopPrefs.lowPerfGraphics}
             speechLevelRef={speechLevelRef}
             containerClassName="relative w-full h-[260px] sm:h-[300px] lg:h-auto lg:flex-[50] lg:min-h-[240px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-[#EFE9DF]"
           />
@@ -1731,6 +2630,103 @@ export function ClassroomView({
             )}
           </div>
 
+          {/* Chat Management Bar: New Chat (select chapter to re-study), Archive, Clear Chat */}
+          <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-[#151E29] flex flex-wrap items-center justify-between gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setNewChatModalOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-teal-600 whitespace-nowrap"
+              >
+                <BookOpenCheck className="w-3 h-3 text-teal-700 dark:text-teal-400" />
+                New Chat
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenArchiveModal}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-teal-600 whitespace-nowrap"
+              >
+                <Archive className="w-3 h-3 text-teal-700 dark:text-teal-400" />
+                Archive
+              </button>
+              {!confirmClearOpen ? (
+                <button
+                  type="button"
+                  disabled={clearingChat}
+                  onClick={() => setConfirmClearOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-red-400 hover:text-red-700 dark:hover:text-red-300 whitespace-nowrap"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Clear Chat
+                </button>
+              ) : (
+                <div className="inline-flex items-center gap-1 text-[11px]">
+                  <span className="text-slate-600 dark:text-slate-300">Clear messages?</span>
+                  <button
+                    type="button"
+                    disabled={clearingChat}
+                    onClick={() => void handleConfirmClearChat()}
+                    className="px-2 py-0.5 rounded bg-red-600 text-white font-semibold hover:bg-red-700 whitespace-nowrap"
+                  >
+                    {clearingChat ? 'Clearing...' : 'Confirm'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearOpen(false)}
+                    className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {!startChoicePending && !questionModeActive && (
+              <button
+                type="button"
+                onClick={() => void handleRaiseHand()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-amber-600 text-white hover:bg-amber-700 whitespace-nowrap"
+              >
+                <Hand className="w-3 h-3" />
+                Raise Hand
+              </button>
+            )}
+          </div>
+
+          {questionModeActive && (
+            <QuestionModePanel
+              teacherName={teacherName}
+              studentName={studentName}
+              status={questionStatus}
+              pausedLesson={pausedLesson}
+              recognizedSpeech={recognizedSpeech}
+              interimSpeech={interimSpeech}
+              micPermissionError={micPermissionError}
+              micLevel={micLevel}
+              teacherSpeechLevel={teacherSpeechUiLevel}
+              voiceEnabled={voiceEnabled}
+              malayalamAllowed={malayalamAllowed}
+              attemptCount={doubtAttemptCount}
+              manualQuestion={manualQuestion}
+              loadingChat={loadingChat}
+              reducedMotion={reducedMotion || desktopPrefs.lowPerfGraphics}
+              onManualQuestionChange={setManualQuestion}
+              onSubmitManualQuestion={() => void submitQuestionTurn(manualQuestion, 'doubt')}
+              onStartListening={() => void startQuestionListening()}
+              onStopListening={stopQuestionListening}
+              onRepeatExplanation={handleRepeatExplanation}
+              onEndQuestion={handleEndQuestion}
+              onResumeLesson={handleResumeLesson}
+              onToggleMute={() => {
+                if (voiceEnabled) stopSpeaking();
+                setVoiceEnabled((v) => !v);
+              }}
+              onQuickFollowUp={(prompt, hint, forceMl) =>
+                void submitQuestionTurn(prompt, hint, Boolean(forceMl))
+              }
+            />
+          )}
+
           {/* Messages */}
           <div
             ref={chatScrollRef}
@@ -1741,45 +2737,109 @@ export function ClassroomView({
             }}
             className="flex-1 overflow-y-auto p-4 space-y-4"
           >
-            {messages.map((m, idx) => (
-              <div key={m.id ?? idx} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
-                <div
-                  className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap ${
-                    m.role === 'user'
-                      ? 'bg-teal-700 text-white'
-                      : 'bg-slate-50 dark:bg-slate-900/70 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  <div>{m.messageEn}</div>
-                  {m.role === 'assistant' && m.messageMl && showMalayalam && malayalamAllowed && (
-                    <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 text-xs font-malayalam text-teal-800 dark:text-teal-300">
-                      {m.messageMl}
-                      <button
-                        type="button"
-                        onClick={() => void speakText(m.messageMl, 'ml-IN', undefined, true)}
-                        className="ml-2 underline text-[11px]"
-                      >
-                        Listen in Malayalam
-                      </button>
-                    </div>
-                  )}
-                  {m.role === 'assistant' && (
+            {startChoicePending ? (
+              <div className="h-full flex items-center justify-center">
+                <div className="w-full max-w-sm rounded-xl border border-teal-200 dark:border-teal-800/80 bg-teal-50/60 dark:bg-teal-950/25 p-4 space-y-3.5 text-center">
+                  <div>
+                    <p className="text-xs font-medium text-teal-700 dark:text-teal-300">
+                      Chapter {activeChapter.chapterNumber} · {activeChapter.title}
+                    </p>
+                    <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100 mt-1">
+                      How would you like to start, {studentName}?
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                      {loadingHistory
+                        ? 'Checking your saved progress...'
+                        : pendingHistory.length > 0 || (chProgress?.currentStep ?? 1) > 1
+                          ? `Saved at Step ${chProgress?.currentStep || 1}/10${pendingHistory.length > 0 ? ` · ${pendingHistory.length} saved messages` : ''}`
+                          : 'Ready to begin Step 1 with your teacher.'}
+                    </p>
+                  </div>
+                  <div className="space-y-2">
                     <button
                       type="button"
-                      onClick={() => void speakText(m.messageEn, 'en-IN', m.messageMl, true)}
-                      className="mt-2 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-teal-700"
+                      disabled={loadingHistory || startingFresh}
+                      onClick={() => void handleContinueWhereLeftOff()}
+                      className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-teal-700 text-white text-left hover:bg-teal-800 disabled:opacity-50 transition-colors"
                     >
-                      <Volume2 className="w-3 h-3" />
-                      Speak aloud
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold">
+                          Continue from where I left off
+                        </div>
+                        <div className="text-[11px] text-teal-100">
+                          {pendingHistory.length > 0
+                            ? `Resume chat at Step ${chProgress?.currentStep || 1}/10`
+                            : (chProgress?.currentStep ?? 1) > 1
+                              ? `Resume from Step ${chProgress?.currentStep}/10`
+                              : 'Start right where your progress is (Step 1)'}
+                        </div>
+                      </div>
+                      <Play className="w-4 h-4 shrink-0" />
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      disabled={loadingHistory || startingFresh}
+                      onClick={() => void handleStartFromBeginning()}
+                      className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A] text-slate-800 dark:text-slate-100 text-left hover:border-teal-600 disabled:opacity-50 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold">
+                          {startingFresh ? 'Starting fresh...' : 'Start from beginning'}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {pendingHistory.length > 0 || (chProgress?.currentStep ?? 1) > 1
+                            ? 'Reset to Step 1 and teach fresh from the start'
+                            : 'Begin a fresh Step 1 lesson from the start'}
+                        </div>
+                      </div>
+                      <RotateCcw className="w-4 h-4 shrink-0 text-teal-700 dark:text-teal-400" />
+                    </button>
+                  </div>
                 </div>
               </div>
-            ))}
-            {loadingChat && (
-              <div className="text-xs text-slate-500 dark:text-slate-400 px-2">
-                {teacherName} is writing on the blackboard...
-              </div>
+            ) : (
+              <>
+                {messages.map((m, idx) => (
+                  <div key={m.id ?? idx} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
+                    <div
+                      className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap ${
+                        m.role === 'user'
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-slate-50 dark:bg-slate-900/70 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <div>{m.messageEn}</div>
+                      {m.role === 'assistant' && m.messageMl && showMalayalam && malayalamAllowed && (
+                        <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 text-xs font-malayalam text-teal-800 dark:text-teal-300">
+                          {m.messageMl}
+                          <button
+                            type="button"
+                            onClick={() => void speakText(m.messageMl, 'ml-IN', undefined, true)}
+                            className="ml-2 underline text-[11px]"
+                          >
+                            Listen in Malayalam
+                          </button>
+                        </div>
+                      )}
+                      {m.role === 'assistant' && (
+                        <button
+                          type="button"
+                          onClick={() => void speakText(m.messageEn, 'en-IN', m.messageMl, true)}
+                          className="mt-2 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-teal-700"
+                        >
+                          <Volume2 className="w-3 h-3" />
+                          Speak aloud
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {loadingChat && (
+                  <div className="text-xs text-slate-500 dark:text-slate-400 px-2">
+                    {teacherName} is writing on the blackboard...
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -1883,6 +2943,71 @@ export function ClassroomView({
           </form>
         </div>
       </div>
+
+      {/* Prominent Always-Visible Floating Raise Hand / Ask Teacher Button */}
+      {!startChoicePending && !questionModeActive && (
+        <button
+          type="button"
+          onClick={() => void handleRaiseHand()}
+          aria-label="Raise hand to ask teacher"
+          className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2.5 px-5 py-3.5 min-h-[48px] rounded-2xl bg-amber-600 hover:bg-amber-700 text-white font-display font-semibold text-sm shadow-xl border border-amber-500/70 transition-transform active:scale-95 whitespace-nowrap"
+        >
+          <Hand className={`w-5 h-5 ${reducedMotion || desktopPrefs.lowPerfGraphics ? '' : 'animate-bounce'}`} />
+          <span>Raise Hand · Ask Teacher</span>
+        </button>
+      )}
+
+      {/* Optional Floating Draggable Meera Companion */}
+      {desktopPrefs.floatingAssistantVisible && (
+        <FloatingMeeraWidget
+          teacherName={teacherName}
+          chapterLabel={`Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`}
+          isSpeaking={isSpeaking}
+          questionModeActive={questionModeActive}
+          questionStatus={questionStatus}
+          size={desktopPrefs.floatingSize}
+          position={desktopPrefs.floatingPosition}
+          onPositionChange={(pos) => updateDesktopPrefs({ ...desktopPrefs, floatingPosition: pos })}
+          onRaiseHand={() => void handleRaiseHand()}
+          onHide={() => updateDesktopPrefs({ ...desktopPrefs, floatingAssistantVisible: false })}
+        />
+      )}
+
+      {/* New Chat (Chapter Picker to Re-Study) Modal */}
+      <NewChatChapterModal
+        isOpen={newChatModalOpen}
+        chapters={chapters}
+        activeChapterId={activeChapter.id}
+        progress={progress}
+        busy={restartingChapter}
+        onClose={() => setNewChatModalOpen(false)}
+        onSelectChapterToRestudy={handleSelectChapterToRestudy}
+      />
+
+      {/* Archived Chats Modal */}
+      <ArchiveChatsModal
+        isOpen={archiveModalOpen}
+        archives={archives}
+        loading={loadingArchives}
+        archiving={archivingChat}
+        canArchiveCurrent={messages.length > 0 && !startChoicePending}
+        currentChapterLabel={`Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`}
+        errorMsg={archiveError}
+        onClose={() => setArchiveModalOpen(false)}
+        onArchiveCurrent={handleArchiveCurrentChat}
+        onRestoreArchive={handleRestoreArchive}
+        onDeleteArchive={handleDeleteArchive}
+      />
+
+      {/* Desktop Audio, Shortcuts & Companion Modal */}
+      <DesktopClassroomControlsModal
+        isOpen={desktopControlsOpen}
+        prefs={desktopPrefs}
+        handsFreeInterrupt={handsFreeInterrupt}
+        onToggleHandsFreeInterrupt={() => void handleToggleHandsFreeInterrupt()}
+        onUpdatePrefs={updateDesktopPrefs}
+        onClose={() => setDesktopControlsOpen(false)}
+      />
     </div>
   );
 }

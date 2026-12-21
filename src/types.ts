@@ -222,6 +222,60 @@ export interface ChatMessageRow {
   createdAt?: string;
 }
 
+export interface ArchivedChatRow {
+  id: string;
+  chapterId: string;
+  chapterNumber: number;
+  chapterTitle: string;
+  step: number;
+  messageCount: number;
+  preview: string;
+  archivedAt: string;
+  messages: ChatMessageRow[];
+}
+
+export type QuestionModeStatus =
+  | 'waiting_permission'
+  | 'acknowledging'
+  | 'listening'
+  | 'processing'
+  | 'answering'
+  | 'completed'
+  | 'ready_to_resume';
+
+export interface PausedLessonSnapshot {
+  grade: string;
+  subject: string;
+  chapterId: string;
+  chapterNumber: number;
+  chapterTitle: string;
+  topic: string;
+  lessonStep: number;
+  learningObjective: string;
+  currentExplanation: string;
+  spokenChunks: string[];
+  pausedChunkIndex: number;
+  remainingSpeechText: string;
+  blackboardLines: string[];
+  unfinishedQuestion: string;
+  progressPct: number;
+}
+
+export interface DoubtMeta {
+  confusedConcept: string;
+  teachingMethodUsed: string;
+  offTopicRedirected: boolean;
+  suggestedCheck: 'ask_if_understood' | 'ready_to_resume' | 'needs_another_example';
+}
+
+export interface DoubtAnalyticsSummary {
+  questionsAsked: number;
+  doubtsResolved: number;
+  avgResolutionSeconds: number;
+  repeatedConcepts: Array<{ concept: string; count: number }>;
+  understoodConcepts: string[];
+}
+
 export interface TextbookUploadRow {
   id: string;
   title: string;

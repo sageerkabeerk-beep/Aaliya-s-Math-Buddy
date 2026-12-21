@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, LogOut, Moon, Sun } from 'lucide-react';
+import { ArrowRight, ExternalLink, EyeOff, Hand, LogOut, Moon, Sun } from 'lucide-react';
 import {
   authFetch,
   getCurrentAppwriteUser,
@@ -7,6 +7,7 @@ import {
   logOut,
   pingAppwrite,
 } from './lib/appwrite.ts';
+import { invokeTauri, isTauriDesktop, listenTauriEvent } from './lib/desktop-bridge.ts';
 import {
   GENERATED_IMAGES,
   type AchievementRow,
@@ -166,6 +167,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    let unlisten: (() => void) | null = null;
+    void listenTauriEvent('desktop-raise-hand', () => {
+      if (authUser) setPage('classroom');
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [authUser]);
+
   const handleSignIn = () => {
     setErrorMsg('');
     setAuthModalOpen(true);
@@ -201,6 +215,90 @@ export default function App() {
   const appName = settings?.appName ?? "Aaliya's Math Buddy";
   const completedChapters = progress.filter((p) => p.status === 'completed').length;
   const unreadNotifs = notifications.filter((n) => !n.isRead).length;
+  const isFloatingAssistantMode =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('mode') === 'floating-assistant';
+
+  if (isFloatingAssistantMode) {
+    return (
+      <div className="min-h-screen w-full bg-transparent flex items-center justify-center p-2 select-none">
+        <div className="w-full max-w-[264px] rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-[#151E29]/95 shadow-2xl overflow-hidden">
+          <div
+            data-tauri-drag-region=""
+            className="px-3 py-2 bg-slate-100/90 dark:bg-slate-900/90 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between cursor-grab"
+          >
+            <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+              {teacherName}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (isTauriDesktop()) {
+                  void invokeTauri('toggle_floating_meera', { visible: false });
+                } else {
+                  window.location.search = '';
+                }
+              }}
+              aria-label="Hide floating teacher assistant"
+              className="p-1 rounded-md text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+            >
+              <EyeOff className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="p-3.5 flex flex-col items-center text-center space-y-3">
+            <div className="relative w-20 h-20 rounded-full overflow-hidden border-2 border-teal-600 shadow-md">
+              <img
+                src={GENERATED_IMAGES.teacherAvatar}
+                alt={teacherName}
+                className="w-full h-full object-cover"
+              />
+              <span className="absolute bottom-1 right-1 w-3 h-3 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-[#151E29]" />
+            </div>
+            <div>
+              <p className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Hi {studentName}!
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {activeChapter
+                  ? `Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`
+                  : 'Ready to help with Grade 5 Maths'}
+              </p>
+            </div>
+            <div className="w-full space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (isTauriDesktop()) {
+                    void invokeTauri('trigger_floating_raise_hand');
+                  } else {
+                    window.location.search = '';
+                  }
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-amber-600 text-white hover:bg-amber-700 transition-colors"
+              >
+                <Hand className="w-3.5 h-3.5" />
+                Raise Hand · Ask Doubt
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (isTauriDesktop()) {
+                    void invokeTauri('open_main_classroom');
+                  } else {
+                    window.location.search = '';
+                  }
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Open Classroom
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F8FA] text-[#111827] dark:bg-[#0D131A] dark:text-[#F1F5F9]">

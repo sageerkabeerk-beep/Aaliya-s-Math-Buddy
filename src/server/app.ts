@@ -513,8 +513,301 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
 });
 
 // ---------------------------------------------------------------------------
-// AI Teacher Chat (Gemini Interactions API, server-side only)
+// AI Teacher Chat, Archives, Clear/Re-Study & Doubt Clearing
 // ---------------------------------------------------------------------------
+interface PackedArchivePayload {
+  chapterId: string;
+  chapterNumber: number;
+  chapterTitle: string;
+  step: number;
+  messageCount: number;
+  preview: string;
+  archivedAt: string;
+  messages: Array<{
+    role: 'user' | 'assistant';
+    messageEn: string;
+    messageMl: string;
+    blackboardSteps: string[];
+    visualMode?: string;
+    createdAt?: string;
+  }>;
+}
+
+function packArchiveMetadata(payload: PackedArchivePayload): string {
+  const clone: PackedArchivePayload = {
+    ...payload,
+    preview: payload.preview.slice(0, 120),
+    messages: payload.messages.map((m) => ({
+      role: m.role,
+      messageEn: m.messageEn.slice(0, 260),
+      messageMl: '',
+      blackboardSteps: m.blackboardSteps.slice(0, 2).map((s) => s.slice(0, 80)),
+      visualMode: m.visualMode,
+      createdAt: m.createdAt,
+    })),
+  };
+  while (clone.messages.length > 1 && JSON.stringify(clone).length > 1920) {
+    clone.messages.shift();
+  }
+  let serialized = JSON.stringify(clone);
+  if (serialized.length > 1950 && clone.messages.length === 1) {
+    clone.messages[0] = {
+      ...clone.messages[0]!,
+      messageEn: clone.messages[0]!.messageEn.slice(0, 120),
+      blackboardSteps: [],
+    };
+    serialized = JSON.stringify(clone);
+  }
+  return serialized.slice(0, 1980);
+}
+
+app.get('/api/chat/archives', requireAuth, async (req: AuthRequest, res: Response) => {
+  const studentId = req.studentProfileId;
+  if (!studentId) {
+    res.json({ archives: [] });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const list = await tablesDB.listRows(databaseId, COLLECTIONS.learningHistory, [
+      Query.equal('studentId', studentId),
+      Query.equal('activityType', 'archived_chat'),
+      Query.orderDesc('$createdAt'),
+      Query.limit(40),
+    ]);
+    const archives = list.rows.map((row) => {
+      const d = row as unknown as Record<string, unknown>;
+      const meta = safeJsonParse<Partial<PackedArchivePayload>>(d['metadata'], {});
+      return {
+        id: String(d['$id']),
+        chapterId: String(meta.chapterId ?? d['chapterId'] ?? ''),
+        chapterNumber: Number(meta.chapterNumber ?? 1),
+        chapterTitle: String(meta.chapterTitle ?? 'Chapter Lesson'),
+        step: Number(meta.step ?? 1),
+        messageCount: Number(meta.messageCount ?? (Array.isArray(meta.messages) ? meta.messages.length : 0)),
+        preview: String(meta.preview ?? d['summary'] ?? ''),
+        archivedAt: String(meta.archivedAt ?? d['createdAt'] ?? d['$createdAt'] ?? ''),
+        messages: Array.isArray(meta.messages) ? meta.messages : [],
+      };
+    });
+    res.json({ archives });
+  } catch (error) {
+    console.error('Load chat archives failed:', error);
+    res.status(500).json({ error: 'Unable to load archived chats.' });
+  }
+});
+
+app.post('/api/chat/archives/:archiveId/restore', requireAuth, async (req: AuthRequest, res: Response) => {
+  const studentId = req.studentProfileId;
+  const archiveId = String(req.params['archiveId'] ?? '').trim();
+  if (!studentId || !archiveId) {
+    res.status(400).json({ error: 'Archive ID is required.' });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const doc = (await tablesDB.getRow(
+      databaseId,
+      COLLECTIONS.learningHistory,
+      archiveId,
+    )) as unknown as Record<string, unknown>;
+    if (String(doc['studentId'] ?? '') !== studentId || String(doc['activityType'] ?? '') !== 'archived_chat') {
+      res.status(403).json({ error: 'Access denied for this archived chat.' });
+      return;
+    }
+
+    const meta = safeJsonParse<Partial<PackedArchivePayload>>(doc['metadata'], {});
+    const chapterId = String(meta.chapterId ?? doc['chapterId'] ?? '');
+    const step = Math.min(10, Math.max(1, Number(meta.step ?? 1)));
+    const archivedMsgs = Array.isArray(meta.messages) ? meta.messages : [];
+
+    // Clear current active messages for this chapter before restoring
+    const existing = await tablesDB.listRows(databaseId, COLLECTIONS.chatMessages, [
+      Query.equal('studentId', studentId),
+      Query.equal('chapterId', chapterId),
+      Query.limit(100),
+    ]);
+    await Promise.allSettled(
+      existing.rows.map((m) =>
+        tablesDB.deleteRow(databaseId, COLLECTIONS.chatMessages, String(m.$id)),
+      ),
+    );
+
+    const restoredRows = [];
+    for (const msg of archivedMsgs) {
+      const createdAt = msg.createdAt || new Date().toISOString();
+      const created = await tablesDB.createRow(databaseId, COLLECTIONS.chatMessages, ID.unique(), {
+        studentId,
+        chapterId,
+        role: msg.role === 'user' ? 'user' : 'assistant',
+        messageEn: String(msg.messageEn ?? ''),
+        messageMl: String(msg.messageMl ?? ''),
+        blackboardSteps: JSON.stringify(Array.isArray(msg.blackboardSteps) ? msg.blackboardSteps : []),
+        visualMode: String(msg.visualMode ?? ''),
+        createdAt,
+      });
+      restoredRows.push({
+        id: created.$id,
+        role: msg.role === 'user' ? ('user' as const) : ('assistant' as const),
+        messageEn: String(msg.messageEn ?? ''),
+        messageMl: String(msg.messageMl ?? ''),
+        blackboardSteps: Array.isArray(msg.blackboardSteps) ? msg.blackboardSteps : [],
+        visualMode: String(msg.visualMode ?? ''),
+        createdAt,
+      });
+    }
+
+    // Sync step in studentProgress if row exists
+    const progList = await tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [
+      Query.equal('studentId', studentId),
+      Query.equal('chapterId', chapterId),
+      Query.limit(1),
+    ]);
+    if (progList.rows[0]) {
+      await tablesDB.updateRow(databaseId, COLLECTIONS.studentProgress, progList.rows[0].$id, {
+        currentStep: step,
+        completionPct: Math.round((step / 10) * 100),
+        status: step >= 10 ? 'completed' : 'in_progress',
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    res.json({ restored: true, chapterId, step, messages: restoredRows });
+  } catch (error) {
+    console.error('Restore archive failed:', error);
+    res.status(500).json({ error: 'Unable to restore archived chat.' });
+  }
+});
+
+app.delete('/api/chat/archives/:archiveId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const studentId = req.studentProfileId;
+  const archiveId = String(req.params['archiveId'] ?? '').trim();
+  if (!studentId || !archiveId) {
+    res.status(400).json({ error: 'Archive ID is required.' });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const doc = (await tablesDB.getRow(
+      databaseId,
+      COLLECTIONS.learningHistory,
+      archiveId,
+    )) as unknown as Record<string, unknown>;
+    if (String(doc['studentId'] ?? '') !== studentId || String(doc['activityType'] ?? '') !== 'archived_chat') {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    await tablesDB.deleteRow(databaseId, COLLECTIONS.learningHistory, archiveId);
+    res.json({ deleted: true });
+  } catch (error) {
+    console.error('Delete archive failed:', error);
+    res.status(500).json({ error: 'Unable to delete archived chat.' });
+  }
+});
+
+app.post('/api/chat/:chapterId/archive', requireAuth, async (req: AuthRequest, res: Response) => {
+  const studentId = req.studentProfileId;
+  const chapterId = String(req.params['chapterId'] ?? '').trim();
+  if (!studentId || !chapterId) {
+    res.status(400).json({ error: 'Chapter ID is required.' });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const [chapter, chatList, progList] = await Promise.all([
+      resolveChapterById(chapterId),
+      tablesDB.listRows(databaseId, COLLECTIONS.chatMessages, [
+        Query.equal('studentId', studentId),
+        Query.equal('chapterId', chapterId),
+        Query.orderDesc('$createdAt'),
+        Query.limit(80),
+      ]),
+      tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [
+        Query.equal('studentId', studentId),
+        Query.equal('chapterId', chapterId),
+        Query.limit(1),
+      ]),
+    ]);
+
+    if (chatList.rows.length === 0) {
+      res.status(400).json({ error: 'No active chat messages in this chapter to archive.' });
+      return;
+    }
+
+    const orderedMsgs = [...chatList.rows].reverse().map((m) => {
+      const d = m as unknown as Record<string, unknown>;
+      return {
+        role: (d['role'] === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
+        messageEn: String(d['messageEn'] ?? ''),
+        messageMl: String(d['messageMl'] ?? ''),
+        blackboardSteps: safeJsonParse<string[]>(d['blackboardSteps'], []),
+        visualMode: String(d['visualMode'] ?? ''),
+        createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+      };
+    });
+
+    const progRow = progList.rows[0] as unknown as Record<string, unknown> | undefined;
+    const step = Math.min(10, Math.max(1, Number(progRow?.['currentStep'] ?? 1)));
+    const chNumber = chapter?.chapterNumber ?? 1;
+    const chTitle = chapter?.title ?? 'Mathematics Lesson';
+    const previewMsg =
+      orderedMsgs.find((m) => m.role === 'user')?.messageEn ||
+      orderedMsgs[0]?.messageEn ||
+      `Saved ${orderedMsgs.length} turns`;
+    const archivedAt = new Date().toISOString();
+
+    const payload: PackedArchivePayload = {
+      chapterId,
+      chapterNumber: chNumber,
+      chapterTitle: chTitle,
+      step,
+      messageCount: orderedMsgs.length,
+      preview: previewMsg.slice(0, 140),
+      archivedAt,
+      messages: orderedMsgs,
+    };
+
+    const doc = await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
+      studentId,
+      chapterId,
+      activityType: 'archived_chat',
+      summary: `Archived Ch. ${chNumber}: ${chTitle} (${orderedMsgs.length} turns)`.slice(0, 480),
+      durationMinutes: 0,
+      metadata: packArchiveMetadata(payload),
+      createdAt: archivedAt,
+    });
+
+    // Remove active chat rows so the student starts clean
+    await Promise.allSettled(
+      chatList.rows.map((m) =>
+        tablesDB.deleteRow(databaseId, COLLECTIONS.chatMessages, String(m.$id)),
+      ),
+    );
+
+    const parsedMeta = safeJsonParse<Partial<PackedArchivePayload>>(
+      (doc as unknown as Record<string, unknown>)['metadata'],
+      payload,
+    );
+
+    res.status(201).json({
+      archived: {
+        id: doc.$id,
+        chapterId,
+        chapterNumber: chNumber,
+        chapterTitle: chTitle,
+        step,
+        messageCount: orderedMsgs.length,
+        preview: payload.preview,
+        archivedAt,
+        messages: Array.isArray(parsedMeta.messages) ? parsedMeta.messages : orderedMsgs,
+      },
+    });
+  } catch (error) {
+    console.error('Archive current chat failed:', error);
+    res.status(500).json({ error: 'Unable to archive chat right now.' });
+  }
+});
+
 app.get('/api/chat/:chapterId', requireAuth, async (req: AuthRequest, res: Response) => {
   const studentId = req.studentProfileId;
   const chapterId = String(req.params['chapterId'] ?? '').trim();
@@ -550,12 +843,107 @@ app.get('/api/chat/:chapterId', requireAuth, async (req: AuthRequest, res: Respo
   }
 });
 
+app.delete('/api/chat/:chapterId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const studentId = req.studentProfileId;
+  const chapterId = String(req.params['chapterId'] ?? '').trim();
+  const resetStep = req.query['resetStep'] !== 'false';
+  if (!studentId || !chapterId) {
+    res.json({ cleared: true, deletedCount: 0 });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const list = await tablesDB.listRows(databaseId, COLLECTIONS.chatMessages, [
+      Query.equal('studentId', studentId),
+      Query.equal('chapterId', chapterId),
+      Query.limit(120),
+    ]);
+    await Promise.allSettled(
+      list.rows.map((m) =>
+        tablesDB.deleteRow(databaseId, COLLECTIONS.chatMessages, String(m.$id)),
+      ),
+    );
+    if (resetStep) {
+      const progList = await tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [
+        Query.equal('studentId', studentId),
+        Query.equal('chapterId', chapterId),
+        Query.limit(1),
+      ]);
+      if (progList.rows[0]) {
+        await tablesDB.updateRow(databaseId, COLLECTIONS.studentProgress, progList.rows[0].$id, {
+          currentStep: 1,
+          completionPct: 0,
+          status: 'in_progress',
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+    res.json({ cleared: true, deletedCount: list.rows.length });
+  } catch (error) {
+    console.error('Clear chat failed:', error);
+    res.status(500).json({ error: 'Failed to clear chapter conversation.' });
+  }
+});
+
+const doubtAnalyticsSchema = z.object({
+  chapterId: z.string().trim().min(1).max(128),
+  concept: z.string().trim().min(1).max(200),
+  resolutionSeconds: z.number().int().min(0).max(3600).default(0),
+  understood: z.boolean().default(true),
+  repeatCount: z.number().int().min(1).max(50).default(1),
+});
+
+app.post('/api/analytics/doubt', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = doubtAnalyticsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid doubt analytics payload.' });
+    return;
+  }
+  const studentId = req.studentProfileId;
+  if (!studentId) {
+    res.status(400).json({ error: 'No student profile linked to this account.' });
+    return;
+  }
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const { chapterId, concept, resolutionSeconds, understood, repeatCount } = parsed.data;
+    await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
+      studentId,
+      chapterId,
+      activityType: 'doubt_resolved',
+      summary: `${understood ? 'Cleared' : 'Paused'} doubt on "${concept}" (${repeatCount} ask${repeatCount > 1 ? 's' : ''})`.slice(0, 480),
+      durationMinutes: Math.max(1, Math.round(resolutionSeconds / 60)),
+      metadata: JSON.stringify({ concept, resolutionSeconds, understood, repeatCount }),
+      createdAt: new Date().toISOString(),
+    });
+    res.json({ recorded: true });
+  } catch (error) {
+    console.error('Record doubt analytics failed:', error);
+    res.status(500).json({ error: 'Unable to record doubt resolution.' });
+  }
+});
+
+const questionModeSchema = z
+  .object({
+    active: z.boolean(),
+    pausedExplanation: z.string().max(2500).optional(),
+    pausedTopic: z.string().max(200).optional(),
+    pausedStep: z.number().int().min(1).max(10).optional(),
+    previousDoubts: z.array(z.string().max(400)).max(12).optional(),
+    attemptCount: z.number().int().min(1).max(30).optional(),
+    intentHint: z
+      .enum(['doubt', 'repeat', 'example', 'homework', 'confirm_understood', 'resume'])
+      .optional(),
+  })
+  .optional();
+
 const tutorChatSchema = z.object({
   chapterId: z.string().trim().min(1).max(128),
   message: z.string().trim().min(1).max(1500),
   requestMalayalam: z.boolean().optional(),
   lessonStep: z.number().int().min(1).max(10).optional(),
   isAutoStart: z.boolean().optional(),
+  questionMode: questionModeSchema,
   imageBase64: z.string().max(5_500_000).optional(),
   imageMimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']).optional(),
 });
@@ -586,6 +974,7 @@ async function prepareTutorContext(params: {
   message: string;
   requestMalayalam: boolean;
   lessonStep: number;
+  questionMode?: z.infer<typeof questionModeSchema>;
 }) {
   const { tablesDB, databaseId } = getAdminAppwrite();
   const [chapter, aiConfig, studentName, historyRes] = await Promise.all([
@@ -604,11 +993,28 @@ async function prepareTutorContext(params: {
   if (!chapter) return null;
 
   const teacherName = aiConfig.teacherName;
+  const qm = params.questionMode;
+  const doubtBlock = qm?.active
+    ? `
+QUESTION / DOUBT MODE ACTIVE (Student raised hand mid-lesson):
+- Paused Lesson Step: ${qm.pausedStep ?? params.lessonStep}/10 (${qm.pausedTopic ?? chapter.title}).
+- Paused Teacher Explanation: "${(qm.pausedExplanation ?? '').slice(0, 500)}"
+- Prior doubts in this session (${qm.attemptCount ?? 1} attempt(s)): ${(qm.previousDoubts ?? []).join(' | ') || 'First question'}
+- Student intent hint: ${qm.intentHint ?? 'doubt'}
+INTELLIGENT DOUBT CLEARING RULES:
+1. Understand children's spoken speech, imperfect grammar, or English/Malayalam mix gently without correcting their grammar.
+2. Isolate ONLY the exact micro-step or concept the student is confused about (do NOT re-read the whole chapter from start).
+3. If attemptCount > 1 or intentHint is "example", explain using a COMPLETELY DIFFERENT, simpler teaching method (visual Indian coins/mango grouping, place-value boxes, or small numbers first).
+4. If intentHint is "homework", guide them step-by-step with a hint rather than giving away the final homework answer directly.
+5. If off-topic (not maths or lesson related), kindly smile and redirect back to Chapter ${chapter.chapterNumber}: ${chapter.title} (set offTopicRedirected: true).
+6. If intentHint is "confirm_understood", celebrate warmly and ask if they are ready to resume Step ${qm.pausedStep ?? params.lessonStep} (set suggestedCheck: "ready_to_resume"). Otherwise check gently: "Did that part become clear?" (suggestedCheck: "ask_if_understood").`
+    : '';
+
   const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 maths teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
 Textbook: Revised Mathematics Made Easy – Class 5. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
 Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
 Teach simply step-by-step using Indian examples (₹). Keep replies warm and crisp (2–3 short sentences + 2–3 short blackboard steps) so voice plays fast.
-Malayalam: ${aiConfig.malayalamAssistEnabled ? (params.requestMalayalam ? 'Include a helpful Malayalam line in replyMl.' : 'Leave replyMl empty unless student seems confused.') : 'Leave replyMl empty.'}`;
+Malayalam: ${aiConfig.malayalamAssistEnabled ? (params.requestMalayalam ? 'Include a helpful Malayalam line in replyMl.' : 'Leave replyMl empty unless student seems confused.') : 'Leave replyMl empty.'}${doubtBlock}`;
 
   const transcript = [...historyRes.rows]
     .reverse()
@@ -634,11 +1040,18 @@ async function persistTutorTurn(params: {
   userMessage: string;
   requestMalayalam: boolean;
   skipUserMessage?: boolean;
+  questionMode?: z.infer<typeof questionModeSchema>;
   replyData: {
     replyEn: string;
     replyMl?: string;
     blackboardSteps?: string[];
     followUpQuestion?: string;
+    doubtMeta?: {
+      confusedConcept?: string;
+      teachingMethodUsed?: string;
+      offTopicRedirected?: boolean;
+      suggestedCheck?: string;
+    };
   };
 }) {
   const { tablesDB, databaseId } = getAdminAppwrite();
@@ -646,6 +1059,12 @@ async function persistTutorTurn(params: {
   const assistantText = params.replyData.followUpQuestion
     ? `${params.replyData.replyEn}\n\n${params.replyData.followUpQuestion}`
     : params.replyData.replyEn;
+  const isDoubtTurn = Boolean(params.questionMode?.active && !params.skipUserMessage);
+  const concept =
+    params.replyData.doubtMeta?.confusedConcept ||
+    params.questionMode?.pausedTopic ||
+    params.chapterTitle;
+
   await Promise.allSettled([
     ...(params.skipUserMessage
       ? []
@@ -674,15 +1093,25 @@ async function persistTutorTurn(params: {
     tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
       studentId: params.studentId,
       chapterId: params.chapterId,
-      activityType: 'chat_turn',
-      summary: params.skipUserMessage
-        ? `Started lesson in ${params.chapterTitle}`
-        : `Asked ${params.teacherName} about ${params.chapterTitle}`,
+      activityType: isDoubtTurn ? 'doubt_question' : 'chat_turn',
+      summary: isDoubtTurn
+        ? `Asked doubt on "${concept}" in ${params.chapterTitle}`.slice(0, 480)
+        : params.skipUserMessage
+          ? `Started lesson in ${params.chapterTitle}`.slice(0, 480)
+          : `Asked ${params.teacherName} about ${params.chapterTitle}`.slice(0, 480),
       durationMinutes: 1,
-      metadata: JSON.stringify({
-        requestMalayalam: params.requestMalayalam,
-        autoStart: Boolean(params.skipUserMessage),
-      }),
+      metadata: JSON.stringify(
+        isDoubtTurn
+          ? {
+              concept,
+              attemptCount: params.questionMode?.attemptCount ?? 1,
+              offTopicRedirected: Boolean(params.replyData.doubtMeta?.offTopicRedirected),
+            }
+          : {
+              requestMalayalam: params.requestMalayalam,
+              autoStart: Boolean(params.skipUserMessage),
+            },
+      ),
       createdAt: new Date().toISOString(),
     }),
   ]);
@@ -709,6 +1138,7 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
     requestMalayalam = false,
     lessonStep = 1,
     isAutoStart = false,
+    questionMode,
     imageBase64,
     imageMimeType,
   } = parsed.data;
@@ -720,6 +1150,7 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
       message,
       requestMalayalam,
       lessonStep,
+      questionMode,
     });
     if (!ctx) {
       res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
@@ -736,11 +1167,15 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
+    const metaShapeHint = questionMode?.active
+      ? `{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"encouraging","followUpQuestion":"","doubtMeta":{"confusedConcept":"short concept name","teachingMethodUsed":"visual_example","offTopicRedirected":false,"suggestedCheck":"ask_if_understood"}}`
+      : `{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"explaining","followUpQuestion":""}`;
+
     const streamSystem = `${ctx.systemInstruction}
 Output format:
 First write your natural, friendly English teaching reply directly (do NOT wrap it in JSON).
 Then, on a new line at the very end, output ${META_MARKER} followed immediately by compact JSON:
-{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"explaining","followUpQuestion":""}
+${metaShapeHint}
 Allowed expression values: welcoming, explaining, pointing, encouraging, celebrating.`;
 
     const ai = getGeminiClient();
@@ -802,7 +1237,29 @@ Allowed expression values: welcoming, explaining, pointing, encouraging, celebra
       replyMl?: string;
       expression?: string;
       followUpQuestion?: string;
+      doubtMeta?: {
+        confusedConcept?: string;
+        teachingMethodUsed?: string;
+        offTopicRedirected?: boolean;
+        suggestedCheck?: 'ask_if_understood' | 'ready_to_resume' | 'needs_another_example';
+      };
     }>(metaRaw.replace(/^```json\s*|\s*```$/g, ''), {});
+
+    const doubtMeta = questionMode?.active
+      ? {
+          confusedConcept:
+            meta.doubtMeta?.confusedConcept ||
+            questionMode.pausedTopic ||
+            ctx.chapter.title,
+          teachingMethodUsed: meta.doubtMeta?.teachingMethodUsed || 'step_by_step',
+          offTopicRedirected: Boolean(meta.doubtMeta?.offTopicRedirected),
+          suggestedCheck:
+            meta.doubtMeta?.suggestedCheck ||
+            (questionMode.intentHint === 'confirm_understood'
+              ? 'ready_to_resume'
+              : 'ask_if_understood'),
+        }
+      : undefined;
 
     const replyData = {
       replyEn: replyEn || `Great question, ${ctx.studentName}! Let's look at it step by step.`,
@@ -814,6 +1271,7 @@ Allowed expression values: welcoming, explaining, pointing, encouraging, celebra
       visualHint: '',
       followUpQuestion: meta.followUpQuestion ?? '',
       expression: meta.expression || 'pointing',
+      ...(doubtMeta ? { doubtMeta } : {}),
     };
 
     sendEvent('done', replyData);
@@ -829,6 +1287,7 @@ Allowed expression values: welcoming, explaining, pointing, encouraging, celebra
       userMessage: message,
       requestMalayalam,
       skipUserMessage: isAutoStart,
+      questionMode,
       replyData,
     }).catch((err) => console.warn('[Tutor stream persist]', err));
   } catch (error) {
@@ -861,6 +1320,7 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       message,
       requestMalayalam = false,
       lessonStep = 1,
+      questionMode,
       imageBase64,
       imageMimeType,
     } = parsed.data;
@@ -870,6 +1330,7 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       message,
       requestMalayalam,
       lessonStep,
+      questionMode,
     });
     if (!ctx) {
       res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
@@ -906,6 +1367,18 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
               type: 'string',
               enum: ['welcoming', 'explaining', 'pointing', 'encouraging', 'celebrating'],
             },
+            doubtMeta: {
+              type: 'object',
+              properties: {
+                confusedConcept: { type: 'string' },
+                teachingMethodUsed: { type: 'string' },
+                offTopicRedirected: { type: 'boolean' },
+                suggestedCheck: {
+                  type: 'string',
+                  enum: ['ask_if_understood', 'ready_to_resume', 'needs_another_example'],
+                },
+              },
+            },
           },
           required: ['replyEn', 'replyMl', 'blackboardSteps', 'visualHint', 'followUpQuestion', 'expression'],
         },
@@ -913,7 +1386,20 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
     });
 
     const rawText = interaction.output_text?.trim() ?? '{}';
-    const replyData = safeJsonParse(rawText, {
+    const replyData = safeJsonParse<{
+      replyEn: string;
+      replyMl: string;
+      blackboardSteps: string[];
+      visualHint: string;
+      followUpQuestion: string;
+      expression: string;
+      doubtMeta?: {
+        confusedConcept?: string;
+        teachingMethodUsed?: string;
+        offTopicRedirected?: boolean;
+        suggestedCheck?: 'ask_if_understood' | 'ready_to_resume' | 'needs_another_example';
+      };
+    }>(rawText, {
       replyEn: rawText || `Great question, ${ctx.studentName}! Let's work through it on the blackboard.`,
       replyMl: '',
       blackboardSteps: [`Ch. ${ctx.chapter.chapterNumber}: ${ctx.chapter.title}`, 'Read carefully step by step.'],
@@ -922,7 +1408,26 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       expression: 'explaining',
     });
 
-    res.json(replyData);
+    const normalizedDoubtMeta = questionMode?.active
+      ? {
+          confusedConcept:
+            replyData.doubtMeta?.confusedConcept || questionMode.pausedTopic || ctx.chapter.title,
+          teachingMethodUsed: replyData.doubtMeta?.teachingMethodUsed || 'step_by_step',
+          offTopicRedirected: Boolean(replyData.doubtMeta?.offTopicRedirected),
+          suggestedCheck:
+            replyData.doubtMeta?.suggestedCheck ||
+            (questionMode.intentHint === 'confirm_understood'
+              ? 'ready_to_resume'
+              : 'ask_if_understood'),
+        }
+      : undefined;
+
+    const finalPayload = {
+      ...replyData,
+      ...(normalizedDoubtMeta ? { doubtMeta: normalizedDoubtMeta } : {}),
+    };
+
+    res.json(finalPayload);
     void persistTutorTurn({
       studentId,
       chapterId: ctx.chapter.id,
@@ -931,7 +1436,8 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       teacherName: ctx.teacherName,
       userMessage: message,
       requestMalayalam,
-      replyData,
+      questionMode,
+      replyData: finalPayload,
     }).catch((err) => console.warn('[Tutor persist]', err));
   } catch (error) {
     console.error('Gemini tutor error:', error);
@@ -1951,17 +2457,58 @@ app.get('/api/reports/summary', requireAuth, async (req: AuthRequest, res: Respo
     const activeStudent = reqSid ? students.find((s) => s.id === reqSid) ?? null : students[0] ?? null;
 
     if (!activeStudent) {
-      res.json({ students, activeStudent: null, progress: [], results: [], history: [], chapters: [], homework: [] });
+      res.json({ students, activeStudent: null, progress: [], results: [], history: [], chapters: [], homework: [], doubtAnalytics: null });
       return;
     }
 
     const [progRes, quizRes, histRes, chRes, hwRes] = await Promise.all([
       tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [Query.equal('studentId', activeStudent.id), Query.limit(50)]),
       tablesDB.listRows(databaseId, COLLECTIONS.quizResults, [Query.equal('studentId', activeStudent.id), Query.orderDesc('$createdAt'), Query.limit(20)]),
-      tablesDB.listRows(databaseId, COLLECTIONS.learningHistory, [Query.equal('studentId', activeStudent.id), Query.orderDesc('$createdAt'), Query.limit(50)]),
+      tablesDB.listRows(databaseId, COLLECTIONS.learningHistory, [Query.equal('studentId', activeStudent.id), Query.orderDesc('$createdAt'), Query.limit(100)]),
       tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [Query.orderAsc('chapterNumber'), Query.limit(50)]),
       tablesDB.listRows(databaseId, COLLECTIONS.homework, [Query.equal('studentId', activeStudent.id), Query.orderDesc('$createdAt'), Query.limit(30)]),
     ]);
+
+    const conceptCounts = new Map<string, number>();
+    const understoodSet = new Set<string>();
+    let questionsAsked = 0;
+    let doubtsResolved = 0;
+    let resolutionSecSum = 0;
+    let resolutionCount = 0;
+
+    for (const h of histRes.rows) {
+      const d = h as unknown as Record<string, unknown>;
+      const actType = String(d['activityType'] ?? '');
+      const meta = safeJsonParse<Record<string, unknown>>(d['metadata'], {});
+      if (actType === 'doubt_question') {
+        questionsAsked += 1;
+        const concept = String(meta['concept'] ?? '').trim();
+        if (concept) {
+          conceptCounts.set(concept, (conceptCounts.get(concept) ?? 0) + 1);
+        }
+      } else if (actType === 'doubt_resolved') {
+        const understood = meta['understood'] !== false;
+        const concept = String(meta['concept'] ?? '').trim();
+        const secs = Number(meta['resolutionSeconds'] ?? 0);
+        const repeatCount = Number(meta['repeatCount'] ?? 1);
+        if (understood) {
+          doubtsResolved += 1;
+          if (concept) understoodSet.add(concept);
+        }
+        if (secs > 0) {
+          resolutionSecSum += secs;
+          resolutionCount += 1;
+        }
+        if (concept && repeatCount > 1 && !conceptCounts.has(concept)) {
+          conceptCounts.set(concept, repeatCount);
+        }
+      }
+    }
+
+    const repeatedConcepts = [...conceptCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([concept, count]) => ({ concept, count }));
 
     res.json({
       students,
@@ -1983,18 +2530,21 @@ app.get('/api/reports/summary', requireAuth, async (req: AuthRequest, res: Respo
           createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
         };
       }),
-      history: histRes.rows.map((h) => {
-        const d = h as unknown as Record<string, unknown>;
-        return {
-          id: String(d['$id']),
-          studentId: String(d['studentId'] ?? ''),
-          chapterId: d['chapterId'] ? String(d['chapterId']) : null,
-          activityType: String(d['activityType'] ?? ''),
-          summary: String(d['summary'] ?? ''),
-          durationMinutes: Number(d['durationMinutes'] ?? 0),
-          createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
-        };
-      }),
+      history: histRes.rows
+        .filter((h) => String((h as unknown as Record<string, unknown>)['activityType'] ?? '') !== 'archived_chat')
+        .slice(0, 50)
+        .map((h) => {
+          const d = h as unknown as Record<string, unknown>;
+          return {
+            id: String(d['$id']),
+            studentId: String(d['studentId'] ?? ''),
+            chapterId: d['chapterId'] ? String(d['chapterId']) : null,
+            activityType: String(d['activityType'] ?? ''),
+            summary: String(d['summary'] ?? ''),
+            durationMinutes: Number(d['durationMinutes'] ?? 0),
+            createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
+          };
+        }),
       chapters: chRes.rows.map((c) => mapChapterDoc(c as unknown as Record<string, unknown>)),
       homework: hwRes.rows.map((h) => {
         const d = h as unknown as Record<string, unknown>;
@@ -2011,6 +2561,13 @@ app.get('/api/reports/summary', requireAuth, async (req: AuthRequest, res: Respo
           createdAt: String(d['createdAt'] ?? d['$createdAt'] ?? ''),
         };
       }),
+      doubtAnalytics: {
+        questionsAsked,
+        doubtsResolved,
+        avgResolutionSeconds: resolutionCount > 0 ? Math.round(resolutionSecSum / resolutionCount) : 0,
+        repeatedConcepts,
+        understoodConcepts: [...understoodSet].slice(0, 8),
+      },
     });
   } catch (error) {
     console.error('Reports error:', error);

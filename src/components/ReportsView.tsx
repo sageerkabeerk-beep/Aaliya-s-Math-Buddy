@@ -29,6 +29,13 @@ export function ReportsView() {
   const [history, setHistory] = useState<LearningHistoryRow[]>([]);
   const [chapters, setChapters] = useState<TextbookChapter[]>([]);
   const [homework, setHomework] = useState<HomeworkRow[]>([]);
+  const [doubtAnalytics, setDoubtAnalytics] = useState<{
+    questionsAsked: number;
+    doubtsResolved: number;
+    avgResolutionSeconds: number;
+    repeatedConcepts: Array<{ concept: string; count: number }>;
+    understoodConcepts: string[];
+  } | null>(null);
 
   const loadReport = async (studentId?: string) => {
     setLoading(true);
@@ -47,6 +54,7 @@ export function ReportsView() {
       setHistory(data.history ?? []);
       setChapters(data.chapters ?? []);
       setHomework(data.homework ?? []);
+      setDoubtAnalytics(data.doubtAnalytics ?? null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load reports.');
     } finally {
@@ -189,6 +197,30 @@ export function ReportsView() {
                 : 'No weak chapters flagged right now — keep up the steady progress!'}
             </p>
           </div>
+          {doubtAnalytics && (
+            <div className="text-sm pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Classroom Questions &amp; Doubt Resolution
+              </div>
+              <p className="text-xs text-slate-700 dark:text-slate-200 font-mono-num">
+                {doubtAnalytics.questionsAsked} questions asked · {doubtAnalytics.doubtsResolved} doubts resolved
+                {doubtAnalytics.avgResolutionSeconds > 0
+                  ? ` · avg ${doubtAnalytics.avgResolutionSeconds}s`
+                  : ''}
+              </p>
+              {doubtAnalytics.repeatedConcepts.length > 0 && (
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  Topics needing extra explanation:{' '}
+                  {doubtAnalytics.repeatedConcepts.map((c) => `${c.concept} (${c.count})`).join(' · ')}
+                </p>
+              )}
+              {doubtAnalytics.understoodConcepts.length > 0 && (
+                <p className="text-xs text-teal-700 dark:text-teal-300">
+                  Understood after help: {doubtAnalytics.understoodConcepts.join(' · ')}
+                </p>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5 space-y-3">
