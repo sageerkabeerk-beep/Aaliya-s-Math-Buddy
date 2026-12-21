@@ -76,7 +76,11 @@ interface ClassroomViewProps {
 }
 
 const QUICK_COMMANDS = [
-  { label: 'Start lesson', text: 'Greet me warmly and teach the first concept of this chapter with one simple Indian example.', ml: false },
+  {
+    label: 'Start lesson',
+    text: 'Greet me warmly in English, briefly introduce what this chapter is about, tell me what lesson we are going to learn today, and guide me into Step 1.',
+    ml: false,
+  },
   { label: 'Explain again', text: 'Teacher, please explain this again in a simpler way.', ml: false },
   { label: 'Easy example', text: 'Please give me an easy real-life Indian example.', ml: false },
   { label: 'Show on blackboard', text: 'Show me step by step on the blackboard.', ml: false },
@@ -509,7 +513,9 @@ export function ClassroomView({
       setStartingFresh(false);
     }
 
-    const openingPrompt = `Greet ${studentName} warmly, welcome them to Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}), immediately teach the first key concept simply using one relatable Indian daily-life example (₹, Kerala/school/home), write 2–3 crisp points for the blackboard, and finish with one friendly warm-up question to begin!`;
+    const chapterOverview = activeChapter.summary;
+    const lessonGoals = activeChapter.learningObjectives.slice(0, 3).join('; ');
+    const openingPrompt = `Greet ${studentName} warmly in English, briefly explain what Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}) is about (${chapterOverview}), brief ${studentName} on the lesson you are going to take today (${lessonGoals || 'Step 1: Introduction and core concept'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question to begin!`;
     await streamTutorTurn({
       chapter: activeChapter,
       message: openingPrompt,
@@ -528,6 +534,7 @@ export function ClassroomView({
     streamAbortRef.current = controller;
 
     const savedStep = chProgress?.currentStep || 1;
+    const stepLabel = LESSON_STEPS.find((s) => s.step === savedStep)?.label ?? 'Lesson';
     setActiveStep(savedStep);
     setStartChoicePending(false);
     stickToBottomRef.current = true;
@@ -540,13 +547,14 @@ export function ClassroomView({
       }
       requestAnimationFrame(() => scrollChatToBottom(true));
       if (voiceEnabledRef.current) {
-        const welcomeBack = `Welcome back, ${studentName}! Let's continue Chapter ${activeChapter.chapterNumber}: ${activeChapter.title} from Step ${savedStep}.`;
+        const chapterBrief = activeChapter.summary ? ` ${activeChapter.summary}` : '';
+        const welcomeBack = `Hello ${studentName}! Welcome back to Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}.${chapterBrief} Today we are continuing Step ${savedStep}, ${stepLabel}.`;
         void speakText(welcomeBack, 'en-IN', undefined);
       }
       return;
     }
 
-    const continuePrompt = `Welcome ${studentName} back to Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" at Step ${savedStep} of 10 (${LESSON_STEPS.find((s) => s.step === savedStep)?.label ?? 'Lesson'}). Give a brief warm recap and teach the next concept with a simple Indian example and one question!`;
+    const continuePrompt = `Greet ${studentName} warmly in English, briefly remind them what Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" is about (${activeChapter.summary}), brief them on today's lesson at Step ${savedStep} of 10 (${stepLabel}), and start teaching with a simple Indian example and one question!`;
     await streamTutorTurn({
       chapter: activeChapter,
       message: continuePrompt,
@@ -2061,7 +2069,8 @@ export function ClassroomView({
       ...(chapter.workedExamples[0]?.steps.slice(0, 3) ?? chapter.learningObjectives.slice(0, 2)),
     ]);
 
-    const openingPrompt = `Greet ${studentName} warmly, welcome them to re-study Chapter ${chapter.chapterNumber}: "${chapter.title}" (Pages ${chapter.startPage}–${chapter.endPage}) from the beginning, teach Step 1 with a fresh simple Indian example, write 2–3 points on the blackboard, and ask one warm-up question!`;
+    const lessonGoals = chapter.learningObjectives.slice(0, 3).join('; ');
+    const openingPrompt = `Greet ${studentName} warmly in English to re-study Chapter ${chapter.chapterNumber}: "${chapter.title}" (Pages ${chapter.startPage}–${chapter.endPage}), briefly introduce what this chapter covers (${chapter.summary}), brief ${studentName} on today's Step 1 lesson (${lessonGoals || 'core concepts and Indian examples'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question!`;
     await streamTutorTurn({
       chapter,
       message: openingPrompt,
@@ -2214,6 +2223,7 @@ export function ClassroomView({
             message,
             requestMalayalam: forceMalayalam,
             lessonStep,
+            isAutoStart,
             ...(questionMode ? { questionMode } : {}),
             ...(photo
               ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
@@ -2274,11 +2284,14 @@ export function ClassroomView({
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') return null;
       if (isAutoStart) {
-        // Friendly offline/fallback lesson intro so chapter still greets & teaches immediately
-        const fallbackIntro = `Hello ${studentName}! Welcome to Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.learningObjectives[0] ? `Today we will learn to ${chapter.learningObjectives[0].toLowerCase()}.` : ''} Look at the interactive visual demo on the left to get started!`;
+        // Friendly English greeting + chapter brief + lesson overview when offline
+        const lessonBrief = chapter.learningObjectives[0]
+          ? `In today's lesson, we will start with ${chapter.learningObjectives[0].toLowerCase()}.`
+          : `Today we will explore Step ${lessonStep} together step by step.`;
+        const fallbackIntro = `Hello ${studentName}! Welcome to our maths class on Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.summary} ${lessonBrief} Are you ready to begin?`;
         applyFinalReply({
           replyEn: fallbackIntro,
-          replyMl: chapter.malayalamSummary,
+          replyMl: '',
           blackboardSteps: chapter.learningObjectives.slice(0, 3),
           expression: 'welcoming',
         });

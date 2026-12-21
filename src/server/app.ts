@@ -974,6 +974,7 @@ async function prepareTutorContext(params: {
   message: string;
   requestMalayalam: boolean;
   lessonStep: number;
+  isAutoStart?: boolean;
   questionMode?: z.infer<typeof questionModeSchema>;
 }) {
   const { tablesDB, databaseId } = getAdminAppwrite();
@@ -994,6 +995,16 @@ async function prepareTutorContext(params: {
 
   const teacherName = aiConfig.teacherName;
   const qm = params.questionMode;
+  const startBriefBlock =
+    params.isAutoStart && !qm?.active
+      ? `
+CLASS START BRIEFING (Opening of class):
+- Greet ${studentName} warmly in clear, friendly English (leave replyMl empty).
+- Give a brief, child-friendly overview of what Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) is about: ${chapter.summary}
+- Briefly explain what lesson she is going to teach today (starting at Step ${params.lessonStep}/10, covering: ${chapter.learningObjectives.slice(0, 3).join('; ')}).
+- Keep the spoken greeting + chapter brief + lesson plan warm and crisp (3–4 short English sentences) with 3 concise blackboard overview points, and invite ${studentName} to begin!`
+      : '';
+
   const doubtBlock = qm?.active
     ? `
 QUESTION / DOUBT MODE ACTIVE (Student raised hand mid-lesson):
@@ -1010,11 +1021,20 @@ INTELLIGENT DOUBT CLEARING RULES:
 6. If intentHint is "confirm_understood", celebrate warmly and ask if they are ready to resume Step ${qm.pausedStep ?? params.lessonStep} (set suggestedCheck: "ready_to_resume"). Otherwise check gently: "Did that part become clear?" (suggestedCheck: "ask_if_understood").`
     : '';
 
+  const malayalamLine =
+    params.isAutoStart && !params.requestMalayalam
+      ? 'Leave replyMl completely empty because class starts in English.'
+      : aiConfig.malayalamAssistEnabled
+        ? params.requestMalayalam
+          ? 'Include a helpful Malayalam line in replyMl.'
+          : 'Leave replyMl empty unless student seems confused.'
+        : 'Leave replyMl empty.';
+
   const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 maths teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
 Textbook: Revised Mathematics Made Easy – Class 5. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
 Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
-Teach simply step-by-step using Indian examples (₹). Keep replies warm and crisp (2–3 short sentences + 2–3 short blackboard steps) so voice plays fast.
-Malayalam: ${aiConfig.malayalamAssistEnabled ? (params.requestMalayalam ? 'Include a helpful Malayalam line in replyMl.' : 'Leave replyMl empty unless student seems confused.') : 'Leave replyMl empty.'}${doubtBlock}`;
+Teach simply step-by-step using Indian examples (₹). Keep replies warm and crisp (${params.isAutoStart ? '3–4 short English sentences + 3 crisp blackboard points' : '2–3 short sentences + 2–3 short blackboard steps'}) so voice plays fast.
+Malayalam: ${malayalamLine}${startBriefBlock}${doubtBlock}`;
 
   const transcript = [...historyRes.rows]
     .reverse()
@@ -1150,6 +1170,7 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
       message,
       requestMalayalam,
       lessonStep,
+      isAutoStart,
       questionMode,
     });
     if (!ctx) {
@@ -1320,6 +1341,7 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       message,
       requestMalayalam = false,
       lessonStep = 1,
+      isAutoStart = false,
       questionMode,
       imageBase64,
       imageMimeType,
@@ -1330,6 +1352,7 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       message,
       requestMalayalam,
       lessonStep,
+      isAutoStart,
       questionMode,
     });
     if (!ctx) {
