@@ -1019,7 +1019,12 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
       voice.geminiModel === 'gemini-3.8-flash-lite-tts'
         ? 'gemini-3.8-flash-tts'
         : 'gemini-3.8-flash-lite-tts';
-    const candidateModels = [voice.geminiModel, altModel];
+    // Always include studio model; prefer gemini-3.8-flash-tts when lite is cooling down or unavailable
+    const liteBlocked = (ttsModelCooldownUntil.get('gemini-3.8-flash-lite-tts') ?? 0) > Date.now();
+    const candidateModels =
+      voice.geminiModel === 'gemini-3.8-flash-lite-tts' && liteBlocked
+        ? ['gemini-3.8-flash-tts']
+        : [voice.geminiModel, altModel];
     const now = Date.now();
     let hitRateLimit = false;
     let lastError: unknown = null;
@@ -1030,6 +1035,8 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
         hitRateLimit = true;
         continue;
       }
+      // lite fails over quickly (3.5s) because Free Tier 429s can stall; studio gets full 14s budget
+      const timeoutMs = modelName === 'gemini-3.8-flash-lite-tts' ? 3500 : 14000;
       try {
         const ttsPromise = audioAi.interactions.create({
           model: modelName,
@@ -1057,7 +1064,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
           store: false,
         });
         const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`TTS timeout for ${modelName}`)), 7000),
+          setTimeout(() => reject(new Error(`TTS timeout for ${modelName}`)), timeoutMs),
         );
         const interaction = await Promise.race([ttsPromise, timeoutPromise]);
 
@@ -1079,6 +1086,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
           mimeType,
           voiceId: voice.id,
           model: modelName,
+          voiceSource: 'gemini',
           language,
           failover: modelName !== voice.geminiModel,
           cached: false,
@@ -1094,7 +1102,11 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
           ttsModelCooldownUntil.set(modelName, Date.now() + parseRetryMsFromError(err));
           continue;
         }
-        // On non-429 model errors (404/5xx), try the alternate Gemini TTS model once
+        if (/TTS timeout/i.test(raw) && modelName === 'gemini-3.8-flash-lite-tts') {
+          // Avoid stalling future requests on a hanging/rate-limited lite endpoint
+          ttsModelCooldownUntil.set(modelName, Date.now() + 10 * 60 * 1000);
+          continue;
+        }
         continue;
       }
     }
@@ -1102,10 +1114,11 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
     if (hitRateLimit) {
       res.json({
         fallback: 'browser',
+        voiceSource: 'browser',
         voiceId: voice.id,
         language,
         rateLimited: true,
-        notice: 'Gemini cloud voice quota reached for now — using your device Indian female voice.',
+        notice: 'Gemini Indian female voice quota reached for today — using device voice until reset.',
       });
       return;
     }
@@ -1115,9 +1128,10 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
     }
     res.json({
       fallback: 'browser',
+      voiceSource: 'browser',
       voiceId: voice.id,
       language,
-      notice: 'Cloud voice is temporarily unavailable — using your device voice.',
+      notice: 'Gemini voice is temporarily busy — using your device voice.',
     });
   } catch (error) {
     console.error('Gemini TTS error:', error);

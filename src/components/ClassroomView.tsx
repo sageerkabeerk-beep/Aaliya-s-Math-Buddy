@@ -31,7 +31,7 @@ import { Classroom3D, type TeacherExpression } from './Classroom3D.tsx';
 import { VisualDemoPanel } from './VisualDemoPanel.tsx';
 import { ScratchpadCanvas } from './ScratchpadCanvas.tsx';
 
-const VOICE_PREF_KEY = 'mathbuddy_voice_model_id_v2';
+const VOICE_PREF_KEY = 'mathbuddy_voice_model_id_v3';
 const ML_VOICE_PREF_KEY = 'mathbuddy_ml_voice_enabled';
 
 interface ClassroomViewProps {
@@ -84,6 +84,7 @@ export function ClassroomView({
   const [loadingVoice, setLoadingVoice] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voiceNote, setVoiceNote] = useState('');
+  const [voiceSource, setVoiceSource] = useState<'idle' | 'gemini' | 'browser'>('idle');
   const [selectedVoiceId, setSelectedVoiceId] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(VOICE_PREF_KEY);
@@ -91,7 +92,9 @@ export function ClassroomView({
     } catch {
       // ignore storage errors
     }
-    return resolveVoiceModel(aiConfig?.voiceName).id;
+    const configured = resolveVoiceModel(aiConfig?.voiceName).id;
+    // Upgrade legacy lite:Kore default to expressive Gemini studio:Kore
+    return configured === 'lite:Kore' ? 'studio:Kore' : configured;
   });
   const [malayalamVoiceover, setMalayalamVoiceover] = useState<boolean>(() => {
     try {
@@ -138,11 +141,13 @@ export function ClassroomView({
   useEffect(() => {
     try {
       if (!localStorage.getItem(VOICE_PREF_KEY) && aiConfig?.voiceName) {
-        setSelectedVoiceId(resolveVoiceModel(aiConfig.voiceName).id);
+        const next = resolveVoiceModel(aiConfig.voiceName).id;
+        setSelectedVoiceId(next === 'lite:Kore' ? 'studio:Kore' : next);
       }
     } catch {
       if (aiConfig?.voiceName) {
-        setSelectedVoiceId(resolveVoiceModel(aiConfig.voiceName).id);
+        const next = resolveVoiceModel(aiConfig.voiceName).id;
+        setSelectedVoiceId(next === 'lite:Kore' ? 'studio:Kore' : next);
       }
     }
   }, [aiConfig?.voiceName]);
@@ -660,6 +665,7 @@ export function ClassroomView({
     const model = resolveVoiceModel(selectedVoiceIdRef.current);
 
     if (model.engine === 'browser') {
+      setVoiceSource('browser');
       await speakWithBrowserFallback(cleaned, lang, token);
       return;
     }
@@ -668,13 +674,15 @@ export function ClassroomView({
     const clientCached = clientTtsCacheRef.current.get(cacheKey);
     if (clientCached) {
       setVoiceNote('');
+      setVoiceSource('gemini');
       await playWavWithLipSync(clientCached, token, { text: cleaned, lang, ml: optionalMl });
       return;
     }
 
     setLoadingVoice(true);
     const ttsAbort = new AbortController();
-    const ttsTimeout = window.setTimeout(() => ttsAbort.abort(), 6500);
+    // Generous 18s timeout so Gemini studio voice never gets prematurely aborted into robotic browser voice
+    const ttsTimeout = window.setTimeout(() => ttsAbort.abort(), 18000);
     try {
       const res = await authFetch('/api/tts/speak', {
         method: 'POST',
@@ -694,6 +702,7 @@ export function ClassroomView({
       }
       if (data.fallback === 'browser' || !data.audioBase64) {
         setLoadingVoice(false);
+        setVoiceSource('browser');
         if (typeof data.notice === 'string' && data.notice) {
           setVoiceNote(data.notice);
         }
@@ -702,6 +711,7 @@ export function ClassroomView({
       }
 
       setVoiceNote('');
+      setVoiceSource('gemini');
       if (clientTtsCacheRef.current.size >= 50) {
         const oldest = clientTtsCacheRef.current.keys().next().value;
         if (oldest) clientTtsCacheRef.current.delete(oldest);
@@ -714,7 +724,8 @@ export function ClassroomView({
       window.clearTimeout(ttsTimeout);
       setLoadingVoice(false);
       if (speakTokenRef.current !== token) return;
-      setVoiceNote('Using your device Indian female voice right now.');
+      setVoiceSource('browser');
+      setVoiceNote('Gemini voice could not be reached right now — using device voice.');
       await speakWithBrowserFallback(cleaned, lang, token);
     }
   };
@@ -1273,9 +1284,23 @@ export function ClassroomView({
               ) : (
                 <span className="text-[11px] text-slate-400">English voiceover active</span>
               )}
-              {(loadingVoice || isSpeaking) && (
-                <span className="text-[11px] text-teal-700 dark:text-teal-300">
-                  {loadingVoice ? 'Preparing voice...' : 'Speaking'}
+              {(loadingVoice || isSpeaking || voiceSource !== 'idle') && (
+                <span
+                  className={`text-[11px] ${
+                    voiceSource === 'browser'
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : 'text-teal-700 dark:text-teal-300'
+                  }`}
+                >
+                  {loadingVoice
+                    ? 'Preparing Gemini Indian voice...'
+                    : isSpeaking
+                      ? voiceSource === 'gemini'
+                        ? 'Speaking · Gemini Voice'
+                        : 'Speaking · Device Voice'
+                      : voiceSource === 'gemini'
+                        ? 'Gemini Voice ready'
+                        : 'Device Voice'}
                 </span>
               )}
             </div>

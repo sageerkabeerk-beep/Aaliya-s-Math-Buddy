@@ -176,7 +176,11 @@ export function cleanTextForSpeech(input: string, lang: 'en-IN' | 'ml-IN'): stri
       .replace(/=/g, ' സമം ');
   }
 
-  return out.replace(/\s{2,}/g, ' ').slice(0, 1200).trim();
+  const normalized = out.replace(/\s{2,}/g, ' ').trim();
+  if (normalized.length <= 650) return normalized;
+  const slice = normalized.slice(0, 650);
+  const lastStop = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('! '), slice.lastIndexOf('? '));
+  return (lastStop > 180 ? slice.slice(0, lastStop + 1) : slice).trim();
 }
 
 const FEMALE_VOICE_HINT =
