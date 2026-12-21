@@ -268,6 +268,12 @@ export interface DoubtMeta {
   suggestedCheck: 'ask_if_understood' | 'ready_to_resume' | 'needs_another_example';
 }
 
+export interface LessonMasteryMeta {
+  understood: boolean;
+  readyForNextStep: boolean;
+  feedbackNote: string;
+}
+
 export interface DoubtAnalyticsSummary {
   questionsAsked: number;
   doubtsResolved: number;

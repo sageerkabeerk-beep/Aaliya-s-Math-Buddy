@@ -396,6 +396,7 @@ const progressStepSchema = z.object({
   chapterId: z.string().trim().min(1).max(128),
   stepIndex: z.number().int().min(1).max(10),
   durationMinutes: z.number().int().min(0).max(120).default(2),
+  teacherVerified: z.boolean().default(false),
 });
 
 app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -412,7 +413,7 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
 
   try {
     const { tablesDB, databaseId } = getAdminAppwrite();
-    const { chapterId, stepIndex, durationMinutes } = parsed.data;
+    const { chapterId, stepIndex, durationMinutes, teacherVerified } = parsed.data;
     const chapter = await resolveChapterById(chapterId);
     if (!chapter) {
       res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
@@ -427,21 +428,39 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
       Query.limit(1),
     ]);
 
+    const prevRow = existing.rows[0] as unknown as Record<string, unknown> | undefined;
+    const currentUnlockedStep = prevRow ? Math.max(1, Number(prevRow['currentStep'] ?? 1)) : 1;
+
+    if (stepIndex > currentUnlockedStep) {
+      if (!teacherVerified) {
+        res.status(403).json({
+          error:
+            'Meera Teacher needs to check that you fully understand the current lesson before starting the next step.',
+        });
+        return;
+      }
+      if (stepIndex > currentUnlockedStep + 1) {
+        res.status(403).json({
+          error: 'Please complete the current lesson step with Meera Teacher before skipping ahead.',
+        });
+        return;
+      }
+    }
+
     let saved;
-    if (existing.rows[0]) {
-      const prev = existing.rows[0] as unknown as Record<string, unknown>;
-      const nextStep = Math.max(Number(prev['currentStep'] ?? 0), stepIndex);
+    if (prevRow) {
+      const nextStep = Math.max(Number(prevRow['currentStep'] ?? 0), stepIndex);
       const completionPct = Math.min(100, Math.round((nextStep / 10) * 100));
       const status = completionPct >= 100 ? 'completed' : 'in_progress';
       saved = await tablesDB.updateRow(
         databaseId,
         COLLECTIONS.studentProgress,
-        String(prev['$id']),
+        String(prevRow['$id']),
         {
           currentStep: nextStep,
           completionPct,
           status,
-          timeSpentMinutes: Number(prev['timeSpentMinutes'] ?? 0) + durationMinutes,
+          timeSpentMinutes: Number(prevRow['timeSpentMinutes'] ?? 0) + durationMinutes,
           lastAccessedAt: new Date().toISOString(),
         },
       );
@@ -943,6 +962,7 @@ const tutorChatSchema = z.object({
   requestMalayalam: z.boolean().optional(),
   lessonStep: z.number().int().min(1).max(10).optional(),
   isAutoStart: z.boolean().optional(),
+  checkUnderstanding: z.boolean().optional(),
   questionMode: questionModeSchema,
   imageBase64: z.string().max(5_500_000).optional(),
   imageMimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']).optional(),
@@ -975,6 +995,7 @@ async function prepareTutorContext(params: {
   requestMalayalam: boolean;
   lessonStep: number;
   isAutoStart?: boolean;
+  checkUnderstanding?: boolean;
   questionMode?: z.infer<typeof questionModeSchema>;
 }) {
   const { tablesDB, databaseId } = getAdminAppwrite();
@@ -1003,6 +1024,17 @@ CLASS START BRIEFING (Opening of class):
 - Give a brief, child-friendly overview of what Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) is about: ${chapter.summary}
 - Briefly explain what lesson she is going to teach today (starting at Step ${params.lessonStep}/10, covering: ${chapter.learningObjectives.slice(0, 3).join('; ')}).
 - Keep the spoken greeting + chapter brief + lesson plan warm and crisp (3–4 short English sentences) with 3 concise blackboard overview points, and invite ${studentName} to begin!`
+      : '';
+
+  const masteryBlock =
+    !params.isAutoStart && !qm?.active
+      ? `
+LESSON MASTERY & PROGRESSION GATE:
+- Current lesson is Step ${params.lessonStep}/10 of Chapter ${chapter.chapterNumber}: "${chapter.title}".
+- NEVER mark lessonMastery.understood=true or lessonMastery.readyForNextStep=true unless ${studentName} has ACTUALLY proven they understand this step (by solving a check problem accurately or explaining the rule in their own words).
+- If ${studentName} only says "yes", "ok", "understood", "next lesson", or clicks Check Understanding (${params.checkUnderstanding ? 'STUDENT REQUESTED NEXT-LESSON CHECK' : 'normal turn'}): ask ONE short, concrete check question about Step ${params.lessonStep} FIRST, and set lessonMastery: { understood: false, readyForNextStep: false, feedbackNote: "Asked understanding check question first" }.
+- If ${studentName} gave a wrong or incomplete answer: gently encourage them, clarify the exact mistake with a simpler Indian example, ask a follow-up check question, and keep lessonMastery.understood=false and lessonMastery.readyForNextStep=false.
+- ONLY when ${studentName} clearly answers correctly or explains the concept accurately: praise them warmly, confirm they have mastered Step ${params.lessonStep}, and set lessonMastery: { understood: true, readyForNextStep: true, feedbackNote: "Verified understanding of Step ${params.lessonStep}" }.`
       : '';
 
   const doubtBlock = qm?.active
@@ -1034,7 +1066,7 @@ INTELLIGENT DOUBT CLEARING RULES:
 Textbook: Revised Mathematics Made Easy – Class 5. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
 Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
 Teach simply step-by-step using Indian examples (₹). Keep replies warm and crisp (${params.isAutoStart ? '3–4 short English sentences + 3 crisp blackboard points' : '2–3 short sentences + 2–3 short blackboard steps'}) so voice plays fast.
-Malayalam: ${malayalamLine}${startBriefBlock}${doubtBlock}`;
+Malayalam: ${malayalamLine}${startBriefBlock}${masteryBlock}${doubtBlock}`;
 
   const transcript = [...historyRes.rows]
     .reverse()
@@ -1158,6 +1190,7 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
     requestMalayalam = false,
     lessonStep = 1,
     isAutoStart = false,
+    checkUnderstanding = false,
     questionMode,
     imageBase64,
     imageMimeType,
@@ -1171,6 +1204,7 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
       requestMalayalam,
       lessonStep,
       isAutoStart,
+      checkUnderstanding,
       questionMode,
     });
     if (!ctx) {
@@ -1190,7 +1224,7 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
 
     const metaShapeHint = questionMode?.active
       ? `{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"encouraging","followUpQuestion":"","doubtMeta":{"confusedConcept":"short concept name","teachingMethodUsed":"visual_example","offTopicRedirected":false,"suggestedCheck":"ask_if_understood"}}`
-      : `{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"explaining","followUpQuestion":""}`;
+      : `{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"explaining","followUpQuestion":"","lessonMastery":{"understood":false,"readyForNextStep":false,"feedbackNote":""}}`;
 
     const streamSystem = `${ctx.systemInstruction}
 Output format:
@@ -1264,6 +1298,11 @@ Allowed expression values: welcoming, explaining, pointing, encouraging, celebra
         offTopicRedirected?: boolean;
         suggestedCheck?: 'ask_if_understood' | 'ready_to_resume' | 'needs_another_example';
       };
+      lessonMastery?: {
+        understood?: boolean;
+        readyForNextStep?: boolean;
+        feedbackNote?: string;
+      };
     }>(metaRaw.replace(/^```json\s*|\s*```$/g, ''), {});
 
     const doubtMeta = questionMode?.active
@@ -1282,6 +1321,17 @@ Allowed expression values: welcoming, explaining, pointing, encouraging, celebra
         }
       : undefined;
 
+    const lessonMastery =
+      !isAutoStart && !questionMode?.active
+        ? {
+            understood: Boolean(meta.lessonMastery?.understood),
+            readyForNextStep: Boolean(
+              meta.lessonMastery?.understood && meta.lessonMastery?.readyForNextStep,
+            ),
+            feedbackNote: String(meta.lessonMastery?.feedbackNote ?? ''),
+          }
+        : undefined;
+
     const replyData = {
       replyEn: replyEn || `Great question, ${ctx.studentName}! Let's look at it step by step.`,
       replyMl: meta.replyMl ?? '',
@@ -1293,6 +1343,7 @@ Allowed expression values: welcoming, explaining, pointing, encouraging, celebra
       followUpQuestion: meta.followUpQuestion ?? '',
       expression: meta.expression || 'pointing',
       ...(doubtMeta ? { doubtMeta } : {}),
+      ...(lessonMastery ? { lessonMastery } : {}),
     };
 
     sendEvent('done', replyData);
@@ -1342,6 +1393,7 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       requestMalayalam = false,
       lessonStep = 1,
       isAutoStart = false,
+      checkUnderstanding = false,
       questionMode,
       imageBase64,
       imageMimeType,
@@ -1353,6 +1405,7 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       requestMalayalam,
       lessonStep,
       isAutoStart,
+      checkUnderstanding,
       questionMode,
     });
     if (!ctx) {
@@ -1402,6 +1455,14 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
                 },
               },
             },
+            lessonMastery: {
+              type: 'object',
+              properties: {
+                understood: { type: 'boolean' },
+                readyForNextStep: { type: 'boolean' },
+                feedbackNote: { type: 'string' },
+              },
+            },
           },
           required: ['replyEn', 'replyMl', 'blackboardSteps', 'visualHint', 'followUpQuestion', 'expression'],
         },
@@ -1421,6 +1482,11 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
         teachingMethodUsed?: string;
         offTopicRedirected?: boolean;
         suggestedCheck?: 'ask_if_understood' | 'ready_to_resume' | 'needs_another_example';
+      };
+      lessonMastery?: {
+        understood?: boolean;
+        readyForNextStep?: boolean;
+        feedbackNote?: string;
       };
     }>(rawText, {
       replyEn: rawText || `Great question, ${ctx.studentName}! Let's work through it on the blackboard.`,
@@ -1445,9 +1511,21 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
         }
       : undefined;
 
+    const normalizedLessonMastery =
+      !isAutoStart && !questionMode?.active
+        ? {
+            understood: Boolean(replyData.lessonMastery?.understood),
+            readyForNextStep: Boolean(
+              replyData.lessonMastery?.understood && replyData.lessonMastery?.readyForNextStep,
+            ),
+            feedbackNote: String(replyData.lessonMastery?.feedbackNote ?? ''),
+          }
+        : undefined;
+
     const finalPayload = {
       ...replyData,
       ...(normalizedDoubtMeta ? { doubtMeta: normalizedDoubtMeta } : {}),
+      ...(normalizedLessonMastery ? { lessonMastery: normalizedLessonMastery } : {}),
     };
 
     res.json(finalPayload);

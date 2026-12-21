@@ -7,6 +7,7 @@ import {
   Globe,
   Hand,
   ImagePlus,
+  Lock,
   Maximize2,
   Mic,
   MicOff,
@@ -46,6 +47,7 @@ import {
   type ArchivedChatRow,
   type ChatMessageRow,
   type DoubtMeta,
+  type LessonMasteryMeta,
   type PausedLessonSnapshot,
   type QuestionModeStatus,
   type StudentProgressRow,
@@ -106,6 +108,12 @@ export function ClassroomView({
 
   const chProgress = progress.find((p) => p.chapterId === activeChapter.id);
   const [activeStep, setActiveStep] = useState<number>(chProgress?.currentStep || 1);
+  const [highestUnlockedStep, setHighestUnlockedStep] = useState<number>(
+    Math.max(1, chProgress?.currentStep || 1),
+  );
+  const [verifiedSteps, setVerifiedSteps] = useState<number[]>([]);
+  const [masteryGateNote, setMasteryGateNote] = useState<string>('');
+  const [advancingStep, setAdvancingStep] = useState<boolean>(false);
   const [messages, setMessages] = useState<ChatMessageRow[]>([]);
   const [pendingHistory, setPendingHistory] = useState<ChatMessageRow[]>([]);
   const [startChoicePending, setStartChoicePending] = useState<boolean>(true);
@@ -429,6 +437,10 @@ export function ClassroomView({
     const recovered = loadLessonRecoverySnapshot(activeChapter.id);
     const initialStep = recovered?.lessonStep || p?.currentStep || 1;
     setActiveStep(initialStep);
+    setHighestUnlockedStep(Math.max(1, p?.currentStep || initialStep || 1));
+    setVerifiedSteps([]);
+    setMasteryGateNote('');
+    setAdvancingStep(false);
     setMessages([]);
     setPendingHistory([]);
     setStartChoicePending(true);
@@ -477,6 +489,12 @@ export function ClassroomView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChapter.id]);
 
+  useEffect(() => {
+    if (chProgress?.currentStep) {
+      setHighestUnlockedStep((prev) => Math.max(prev, chProgress.currentStep));
+    }
+  }, [chProgress?.currentStep]);
+
   const handleStartFromBeginning = async () => {
     primeAudio();
     stopSpeaking();
@@ -487,6 +505,9 @@ export function ClassroomView({
     setStartingFresh(true);
     setErrorMsg('');
     setActiveStep(1);
+    setHighestUnlockedStep(1);
+    setVerifiedSteps([]);
+    setMasteryGateNote('');
     setMessages([]);
     setPendingHistory([]);
     setStartChoicePending(false);
@@ -536,6 +557,8 @@ export function ClassroomView({
     const savedStep = chProgress?.currentStep || 1;
     const stepLabel = LESSON_STEPS.find((s) => s.step === savedStep)?.label ?? 'Lesson';
     setActiveStep(savedStep);
+    setHighestUnlockedStep((prev) => Math.max(prev, savedStep));
+    setMasteryGateNote('');
     setStartChoicePending(false);
     stickToBottomRef.current = true;
 
@@ -2056,6 +2079,9 @@ export function ClassroomView({
 
     // Re-studying current chapter directly from Step 1
     setActiveStep(1);
+    setHighestUnlockedStep(1);
+    setVerifiedSteps([]);
+    setMasteryGateNote('');
     setMessages([]);
     setPendingHistory([]);
     setStartChoicePending(false);
@@ -2086,6 +2112,7 @@ export function ClassroomView({
     forceMalayalam: boolean;
     lessonStep: number;
     isAutoStart?: boolean;
+    checkUnderstanding?: boolean;
     questionMode?: {
       active: boolean;
       pausedExplanation?: string;
@@ -2106,6 +2133,7 @@ export function ClassroomView({
     followUpQuestion?: string;
     expression?: string;
     doubtMeta?: DoubtMeta;
+    lessonMastery?: LessonMasteryMeta;
   } | null> => {
     const {
       chapter,
@@ -2113,6 +2141,7 @@ export function ClassroomView({
       forceMalayalam,
       lessonStep,
       isAutoStart = false,
+      checkUnderstanding = false,
       questionMode,
       onSpeechStart,
       onSpeechEnd,
@@ -2151,6 +2180,7 @@ export function ClassroomView({
       followUpQuestion?: string;
       expression?: string;
       doubtMeta?: DoubtMeta;
+      lessonMastery?: LessonMasteryMeta;
     } | null = null;
 
     const applyFinalReply = (data: {
@@ -2160,6 +2190,7 @@ export function ClassroomView({
       followUpQuestion?: string;
       expression?: string;
       doubtMeta?: DoubtMeta;
+      lessonMastery?: LessonMasteryMeta;
     }) => {
       const replyEn = data.replyEn ?? '';
       const fullReply = data.followUpQuestion ? `${replyEn}\n\n${data.followUpQuestion}` : replyEn;
@@ -2170,6 +2201,7 @@ export function ClassroomView({
         followUpQuestion: data.followUpQuestion,
         expression: data.expression,
         doubtMeta: data.doubtMeta,
+        lessonMastery: data.lessonMastery,
       };
       setMessages((prev) =>
         prev.map((m) =>
@@ -2188,6 +2220,23 @@ export function ClassroomView({
       }
       if (data.replyMl) setShowMalayalam(true);
       setExpression((data.expression as TeacherExpression) || 'pointing');
+      if (!isAutoStart && data.lessonMastery?.understood && data.lessonMastery?.readyForNextStep) {
+        setVerifiedSteps((prev) => (prev.includes(lessonStep) ? prev : [...prev, lessonStep]));
+        const nextUnlock = Math.min(10, lessonStep + 1);
+        setHighestUnlockedStep((prev) => Math.max(prev, nextUnlock));
+        if (lessonStep < 10) {
+          setMasteryGateNote(
+            `${teacherName} verified you understand Step ${lessonStep}! You can start Step ${nextUnlock} whenever you are ready.`,
+          );
+        } else {
+          setMasteryGateNote(`${teacherName} confirmed you mastered all 10 steps of this chapter!`);
+        }
+      } else if (!isAutoStart && checkUnderstanding && data.lessonMastery && !data.lessonMastery.understood) {
+        setMasteryGateNote(
+          data.lessonMastery.feedbackNote ||
+            `Answer ${teacherName}'s quick check question first before starting the next lesson.`,
+        );
+      }
       if (fullReply && voiceEnabledRef.current) {
         onSpeechStart?.();
         void speakText(fullReply, 'en-IN', data.replyMl).finally(() => {
@@ -2206,6 +2255,7 @@ export function ClassroomView({
           requestMalayalam: forceMalayalam,
           lessonStep,
           isAutoStart,
+          ...(checkUnderstanding ? { checkUnderstanding: true } : {}),
           ...(questionMode ? { questionMode } : {}),
           ...(photo
             ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
@@ -2224,6 +2274,7 @@ export function ClassroomView({
             requestMalayalam: forceMalayalam,
             lessonStep,
             isAutoStart,
+            ...(checkUnderstanding ? { checkUnderstanding: true } : {}),
             ...(questionMode ? { questionMode } : {}),
             ...(photo
               ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
@@ -2354,21 +2405,92 @@ export function ClassroomView({
     });
   };
 
-  const handleStepComplete = async (stepIndex: number) => {
-    setActiveStep(stepIndex);
-    setExpression(stepIndex >= 8 ? 'celebrating' : 'pointing');
+  const handleRequestUnderstandingCheck = async () => {
+    if (loadingChat || startChoicePending) return;
+    const stepLabel = LESSON_STEPS.find((s) => s.step === activeStep)?.label ?? `Step ${activeStep}`;
+    setMasteryGateNote('');
+    stickToBottomRef.current = true;
+    primeAudio();
+    await streamTutorTurn({
+      chapter: activeChapter,
+      message: `Teacher, I think I understood Step ${activeStep} (${stepLabel}). Please ask me one quick check question to make sure before we start Step ${Math.min(10, activeStep + 1)}.`,
+      forceMalayalam: false,
+      lessonStep: activeStep,
+      checkUnderstanding: true,
+    });
+  };
+
+  const handleAdvanceToNextLesson = async () => {
+    if (loadingChat || advancingStep || startChoicePending || activeStep >= 10) return;
+    const nextStep = activeStep + 1;
+    const canAdvance = verifiedSteps.includes(activeStep) || activeStep < highestUnlockedStep;
+    if (!canAdvance) {
+      await handleRequestUnderstandingCheck();
+      return;
+    }
+
+    setAdvancingStep(true);
+    setErrorMsg('');
+    setMasteryGateNote('');
     try {
-      await authFetch('/api/progress/step', {
+      const res = await authFetch('/api/progress/step', {
         method: 'POST',
         body: JSON.stringify({
           chapterId: activeChapter.id,
-          stepIndex,
+          stepIndex: nextStep,
           durationMinutes: 3,
+          teacherVerified: true,
         }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMasteryGateNote(
+          data.error || `Let's verify Step ${activeStep} with ${teacherName} before starting Step ${nextStep}.`,
+        );
+        return;
+      }
+
+      setHighestUnlockedStep((prev) => Math.max(prev, nextStep));
+      setActiveStep(nextStep);
+      setExpression(nextStep >= 8 ? 'celebrating' : 'pointing');
       onProgressUpdated();
+
+      const nextLabel = LESSON_STEPS.find((s) => s.step === nextStep)?.label ?? `Step ${nextStep}`;
+      stickToBottomRef.current = true;
+      primeAudio();
+      await streamTutorTurn({
+        chapter: activeChapter,
+        message: `Greet ${studentName} warmly on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard, and begin teaching Step ${nextStep} with a friendly question.`,
+        forceMalayalam: false,
+        lessonStep: nextStep,
+        isAutoStart: true,
+      });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not save lesson step.');
+      setErrorMsg(err instanceof Error ? err.message : 'Could not start the next lesson step.');
+    } finally {
+      setAdvancingStep(false);
+    }
+  };
+
+  const handleStepComplete = async (stepIndex: number) => {
+    if (stepIndex <= highestUnlockedStep) {
+      setActiveStep(stepIndex);
+      setMasteryGateNote('');
+      setExpression(stepIndex >= 8 ? 'celebrating' : 'pointing');
+      return;
+    }
+
+    const currentLabel = LESSON_STEPS.find((s) => s.step === activeStep)?.label ?? `Step ${activeStep}`;
+    if (stepIndex === activeStep + 1 && (verifiedSteps.includes(activeStep) || activeStep < highestUnlockedStep)) {
+      await handleAdvanceToNextLesson();
+      return;
+    }
+
+    setMasteryGateNote(
+      `${teacherName} needs to make sure you fully understand Step ${activeStep} (${currentLabel}) before unlocking Step ${stepIndex}.`,
+    );
+    if (!startChoicePending && !loadingChat && stepIndex === highestUnlockedStep + 1) {
+      await handleRequestUnderstandingCheck();
     }
   };
 
@@ -2486,31 +2608,83 @@ export function ClassroomView({
         </div>
       </div>
 
-      {/* Compact 10-step methodology strip */}
-      <div className="overflow-x-auto pb-0.5">
-        <div className="flex items-center gap-1 min-w-max">
-          {LESSON_STEPS.map((s) => {
-            const done = (chProgress?.currentStep ?? 0) >= s.step;
-            const current = activeStep === s.step;
-            return (
-              <button
-                key={s.step}
-                type="button"
-                onClick={() => handleStepComplete(s.step)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  current
-                    ? 'bg-teal-700 text-white'
-                    : done
-                      ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
-                      : 'bg-white dark:bg-[#151E29] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-teal-500'
-                }`}
-              >
-                {done && <CheckCircle2 className="w-3 h-3" />}
-                <span>{s.step}. {s.label}</span>
-              </button>
-            );
-          })}
+      {/* Compact 10-step methodology strip with teacher-verified lesson gate */}
+      <div className="space-y-1">
+        <div className="overflow-x-auto pb-0.5">
+          <div className="flex items-center justify-between gap-2 min-w-max">
+            <div className="flex items-center gap-1">
+              {LESSON_STEPS.map((s) => {
+                const unlocked = s.step <= highestUnlockedStep;
+                const done = s.step < highestUnlockedStep || verifiedSteps.includes(s.step);
+                const current = activeStep === s.step;
+                return (
+                  <button
+                    key={s.step}
+                    type="button"
+                    onClick={() => void handleStepComplete(s.step)}
+                    title={
+                      unlocked
+                        ? `Go to Step ${s.step}: ${s.label}`
+                        : `Locked — answer ${teacherName}'s understanding check to unlock Step ${s.step}`
+                    }
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      current
+                        ? 'bg-teal-700 text-white'
+                        : done
+                          ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                          : unlocked
+                            ? 'bg-white dark:bg-[#151E29] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:border-teal-500'
+                            : 'bg-slate-100/80 dark:bg-slate-900/60 text-slate-400 dark:text-slate-500 border border-slate-200/80 dark:border-slate-800 cursor-not-allowed'
+                    }`}
+                  >
+                    {done ? (
+                      <CheckCircle2 className="w-3 h-3" />
+                    ) : !unlocked ? (
+                      <Lock className="w-3 h-3 opacity-70" />
+                    ) : null}
+                    <span>{s.step}. {s.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            {!startChoicePending && activeStep < 10 && (
+              verifiedSteps.includes(activeStep) || activeStep < highestUnlockedStep ? (
+                <button
+                  type="button"
+                  disabled={loadingChat || advancingStep}
+                  onClick={() => void handleAdvanceToNextLesson()}
+                  className="inline-flex items-center gap-1 px-3 py-1 rounded-md text-[11px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shadow-sm"
+                >
+                  <span>{advancingStep ? 'Starting...' : `Start Step ${activeStep + 1}`}</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={loadingChat || advancingStep}
+                  onClick={() => void handleRequestUnderstandingCheck()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border border-teal-600 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>Check &amp; Next Lesson</span>
+                </button>
+              )
+            )}
+          </div>
         </div>
+        {masteryGateNote && (
+          <div className="flex items-center justify-between gap-2 px-3 py-1 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-900 dark:text-amber-200">
+            <span>{masteryGateNote}</span>
+            <button
+              type="button"
+              onClick={() => setMasteryGateNote('')}
+              aria-label="Dismiss lesson check notice"
+              className="p-0.5 rounded hover:bg-amber-100 dark:hover:bg-amber-900/40"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Single-view studio: Classroom Board + Visual Example (Left) | AI Teacher Chat (Right) */}
@@ -2778,10 +2952,11 @@ export function ClassroomView({
               <button
                 type="button"
                 onClick={() => void handleRaiseHand()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-amber-600 text-white hover:bg-amber-700 whitespace-nowrap"
+                aria-label="Raise hand to ask teacher"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 text-white hover:bg-amber-700 shadow-sm whitespace-nowrap transition-transform active:scale-95"
               >
-                <Hand className="w-3 h-3" />
-                Raise Hand
+                <Hand className={`w-3.5 h-3.5 ${reducedMotion || desktopPrefs.lowPerfGraphics ? '' : 'animate-bounce'}`} />
+                <span>Raise Hand · Ask Teacher</span>
               </button>
             )}
           </div>
@@ -3036,19 +3211,6 @@ export function ClassroomView({
           </form>
         </div>
       </div>
-
-      {/* Prominent Always-Visible Floating Raise Hand / Ask Teacher Button */}
-      {!startChoicePending && !questionModeActive && (
-        <button
-          type="button"
-          onClick={() => void handleRaiseHand()}
-          aria-label="Raise hand to ask teacher"
-          className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2.5 px-5 py-3.5 min-h-[48px] rounded-2xl bg-amber-600 hover:bg-amber-700 text-white font-display font-semibold text-sm shadow-xl border border-amber-500/70 transition-transform active:scale-95 whitespace-nowrap"
-        >
-          <Hand className={`w-5 h-5 ${reducedMotion || desktopPrefs.lowPerfGraphics ? '' : 'animate-bounce'}`} />
-          <span>Raise Hand · Ask Teacher</span>
-        </button>
-      )}
 
       {/* Optional Floating Draggable Meera Companion */}
       {desktopPrefs.floatingAssistantVisible && (
