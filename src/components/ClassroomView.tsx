@@ -120,13 +120,19 @@ export function ClassroomView({
   const [selectedVoiceId, setSelectedVoiceId] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(VOICE_PREF_KEY);
-      if (saved && VOICE_MODEL_OPTIONS.some((v) => v.id === saved)) return saved;
+      if (saved && VOICE_MODEL_OPTIONS.some((v) => v.id === saved)) {
+        if (saved === 'lite:Kore') return 'studio:Kore';
+        if (saved === 'lite:Zephyr') return 'studio:Zephyr';
+        return saved;
+      }
     } catch {
       // ignore storage errors
     }
     const configured = resolveVoiceModel(aiConfig?.voiceName).id;
-    // Upgrade legacy lite:Kore default to expressive Gemini studio:Kore
-    return configured === 'lite:Kore' ? 'studio:Kore' : configured;
+    // Upgrade legacy lite:Kore / lite:Zephyr defaults to expressive Gemini HD Voice Design
+    if (configured === 'lite:Kore') return 'studio:Kore';
+    if (configured === 'lite:Zephyr') return 'studio:Zephyr';
+    return configured;
   });
   const [malayalamVoiceover, setMalayalamVoiceover] = useState<boolean>(() => {
     try {
@@ -657,16 +663,8 @@ export function ClassroomView({
         await new Promise<void>((resolve) => {
           const utter = new SpeechSynthesisUtterance(chunk);
           utter.lang = preferred?.lang || lang;
-          utter.rate = lang === 'ml-IN' ? 0.9 : 0.94;
-          utter.pitch =
-            voiceModel.gender === 'female'
-              ? preferred &&
-                /india|neerja|heera|veena|lekha|priya|aditi|raveena|swara|sobhana/i.test(
-                  `${preferred.name} ${preferred.lang}`,
-                )
-                ? 1.03
-                : 1.06
-              : 0.96;
+          utter.rate = lang === 'ml-IN' ? 0.92 : voiceModel.rateHint;
+          utter.pitch = voiceModel.gender === 'female' ? 1.01 : 0.98;
           if (preferred) utter.voice = preferred;
 
           let finished = false;
@@ -942,7 +940,7 @@ export function ClassroomView({
     return true;
   };
 
-  // Progressive low-latency SSE raw PCM streaming player: first audio starts in ~0.6s
+  // Progressive low-latency SSE raw PCM streaming player with jitter buffer & chunk coalescing
   const streamGeminiPcm = async (
     cleaned: string,
     lang: 'en-IN' | 'ml-IN',
@@ -950,7 +948,7 @@ export function ClassroomView({
     cacheKey: string,
     token: number,
     optionalMl?: string,
-  ): Promise<'played' | 'blocked' | 'fallback'> => {
+  ): Promise<'played' | 'blocked' | 'rate_limited' | 'fallback'> => {
     const abortCtrl = new AbortController();
     ttsAbortRef.current = abortCtrl;
 
@@ -984,8 +982,11 @@ export function ClassroomView({
     let sampleRate = 24000;
     let receivedAnyAudio = false;
     let nextStartTime = 0;
+    let startedScheduling = false;
     let carryByte: number | null = null;
     let blockedByAutoplay = false;
+    const pendingParts: Uint8Array[] = [];
+    let pendingByteLen = 0;
     const collectedBytes: Uint8Array[] = [];
     let totalCollectedLen = 0;
     let analyser: AnalyserNode | null = null;
@@ -1025,10 +1026,33 @@ export function ClassroomView({
       tick();
     };
 
-    const schedulePcmBytes = async (chunkBytes: Uint8Array) => {
+    const flushPendingPcm = async (force = false) => {
       if (speakTokenRef.current !== token) return;
-      collectedBytes.push(chunkBytes);
-      totalCollectedLen += chunkBytes.byteLength;
+      const minBytes = startedScheduling ? 9600 : 14400; // 300ms pre-buffer then ~200ms frames
+      if (!force && pendingByteLen < minBytes) return;
+      if (pendingByteLen === 0 && carryByte === null) return;
+
+      const combined = new Uint8Array(pendingByteLen + (carryByte !== null ? 1 : 0));
+      let writeOffset = 0;
+      if (carryByte !== null) {
+        combined[0] = carryByte;
+        writeOffset = 1;
+        carryByte = null;
+      }
+      for (const part of pendingParts) {
+        combined.set(part, writeOffset);
+        writeOffset += part.byteLength;
+      }
+      pendingParts.length = 0;
+      pendingByteLen = 0;
+
+      let aligned = combined;
+      if (aligned.byteLength % 2 === 1) {
+        carryByte = aligned[aligned.byteLength - 1]!;
+        aligned = aligned.subarray(0, aligned.byteLength - 1);
+      }
+      const sampleCount = Math.floor(aligned.byteLength / 2);
+      if (sampleCount <= 0) return;
 
       if (!ctx) {
         blockedByAutoplay = true;
@@ -1037,7 +1061,7 @@ export function ClassroomView({
       if (ctx.state === 'suspended' && !blockedByAutoplay) {
         await Promise.race([
           ctx.resume().catch(() => {}),
-          new Promise<void>((r) => setTimeout(r, 120)),
+          new Promise<void>((r) => setTimeout(r, 140)),
         ]);
       }
       if (speakTokenRef.current !== token) return;
@@ -1046,28 +1070,20 @@ export function ClassroomView({
         return;
       }
 
-      // Preserve odd byte across chunk boundaries so 16-bit LE samples never misalign
-      let merged: Uint8Array;
-      if (carryByte !== null) {
-        merged = new Uint8Array(chunkBytes.byteLength + 1);
-        merged[0] = carryByte;
-        merged.set(chunkBytes, 1);
-        carryByte = null;
-      } else {
-        merged = chunkBytes;
-      }
-      if (merged.byteLength % 2 === 1) {
-        carryByte = merged[merged.byteLength - 1]!;
-        merged = merged.subarray(0, merged.byteLength - 1);
-      }
-      const sampleCount = Math.floor(merged.byteLength / 2);
-      if (sampleCount <= 0) return;
-
       const audioBuffer = ctx.createBuffer(1, sampleCount, sampleRate);
       const channel = audioBuffer.getChannelData(0);
-      const view = new DataView(merged.buffer, merged.byteOffset, sampleCount * 2);
+      const view = new DataView(aligned.buffer, aligned.byteOffset, sampleCount * 2);
       for (let i = 0; i < sampleCount; i++) {
         channel[i] = view.getInt16(i * 2, true) / 32768;
+      }
+
+      // Smooth 2ms edge fade-in when starting fresh or recovering from a network stall
+      const isFreshOrUnderrun = !startedScheduling || nextStartTime <= ctx.currentTime + 0.015;
+      if (isFreshOrUnderrun) {
+        const fadeSamples = Math.min(48, sampleCount);
+        for (let i = 0; i < fadeSamples; i++) {
+          channel[i] = channel[i]! * (i / fadeSamples);
+        }
       }
 
       const node = ensureAnalyser();
@@ -1076,7 +1092,10 @@ export function ClassroomView({
       if (node) source.connect(node);
       else source.connect(ctx.destination);
 
-      const startAt = Math.max(ctx.currentTime + 0.055, nextStartTime);
+      const startAt = isFreshOrUnderrun
+        ? ctx.currentTime + (startedScheduling ? 0.05 : 0.14)
+        : nextStartTime;
+      startedScheduling = true;
       source.start(startAt);
       nextStartTime = startAt + audioBuffer.duration;
       lastSource = source;
@@ -1095,10 +1114,20 @@ export function ClassroomView({
       }
     };
 
+    const enqueuePcmBytes = async (chunkBytes: Uint8Array) => {
+      if (speakTokenRef.current !== token || chunkBytes.byteLength === 0) return;
+      collectedBytes.push(chunkBytes);
+      totalCollectedLen += chunkBytes.byteLength;
+      pendingParts.push(chunkBytes);
+      pendingByteLen += chunkBytes.byteLength;
+      await flushPendingPcm(false);
+    };
+
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let sseBuf = '';
     let shouldFallback = false;
+    let fallbackRateLimited = false;
 
     while (true) {
       if (speakTokenRef.current !== token) {
@@ -1133,14 +1162,19 @@ export function ClassroomView({
           setVoiceNote('');
         } else if (eventName === 'audio' && typeof payload.data === 'string') {
           receivedAnyAudio = true;
-          await schedulePcmBytes(base64ToWavBytes(payload.data));
+          await enqueuePcmBytes(base64ToWavBytes(payload.data));
         } else if (eventName === 'fallback') {
           shouldFallback = true;
+          fallbackRateLimited = Boolean(payload.rateLimited);
           if (typeof payload.notice === 'string' && payload.notice) {
             setVoiceNote(payload.notice);
           }
         }
       }
+    }
+
+    if (receivedAnyAudio && !shouldFallback) {
+      await flushPendingPcm(true);
     }
 
     if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
@@ -1149,7 +1183,7 @@ export function ClassroomView({
       cancelAnimationFrame(rafMeterRef.current);
       speechLevelRef.current = 0;
       setLoadingVoice(false);
-      return 'fallback';
+      return fallbackRateLimited ? 'rate_limited' : 'fallback';
     }
 
     // Cache full PCM for instant replay on "Speak aloud"
@@ -1187,7 +1221,7 @@ export function ClassroomView({
     if (tailSource && ctx && speakTokenRef.current === token) {
       const remainingMs = Math.max(0, (nextStartTime - ctx.currentTime) * 1000);
       await new Promise<void>((resolve) => {
-        const t = window.setTimeout(resolve, remainingMs + 40);
+        const t = window.setTimeout(resolve, remainingMs + 50);
         const prev = tailSource.onended;
         tailSource.onended = (ev) => {
           if (typeof prev === 'function') prev.call(tailSource, ev);
@@ -1236,7 +1270,7 @@ export function ClassroomView({
       return;
     }
 
-    const cacheKey = `${model.geminiVoice || model.id}|${lang}|${cleanTextForSpeech(cleaned, lang)}`;
+    const cacheKey = `${model.id}|${lang}|${cleanTextForSpeech(cleaned, lang)}`;
 
     // 1. Instant client-side PCM cache hit (<10ms!)
     const cachedPcm = clientPcmCacheRef.current.get(cacheKey);
@@ -1260,19 +1294,65 @@ export function ClassroomView({
       return;
     }
 
-    // 3. Primary path: live Gemini streaming PCM (~0.6s time to first audio!)
+    // 3. Primary path: live Gemini streaming PCM (buffered to avoid chunk choppiness)
+    let streamRateLimited = false;
     setLoadingVoice(true);
     try {
       const outcome = await streamGeminiPcm(cleaned, lang, model.id, cacheKey, token, optionalMl);
       if (outcome === 'played' || outcome === 'blocked' || speakTokenRef.current !== token) {
         return;
       }
+      streamRateLimited = outcome === 'rate_limited';
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError' || speakTokenRef.current !== token) {
         setLoadingVoice(false);
         return;
       }
-      // Fall through to browser voice if streaming endpoint is unreachable
+    }
+
+    // 4. Secondary Gemini path: complete studio WAV via /api/tts/speak (zero SSE proxy/jitter issues)
+    if (!streamRateLimited && speakTokenRef.current === token) {
+      try {
+        const abortCtrl = new AbortController();
+        ttsAbortRef.current = abortCtrl;
+        const wavRes = await authFetch('/api/tts/speak', {
+          method: 'POST',
+          signal: abortCtrl.signal,
+          body: JSON.stringify({
+            text: cleaned,
+            language: lang,
+            voiceId: model.id,
+          }),
+        });
+        if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
+        if (wavRes.ok && speakTokenRef.current === token) {
+          const wavData = await wavRes.json();
+          if (typeof wavData.audioBase64 === 'string' && wavData.audioBase64) {
+            if (clientTtsCacheRef.current.size >= 36) {
+              const oldest = clientTtsCacheRef.current.keys().next().value;
+              if (oldest) clientTtsCacheRef.current.delete(oldest);
+            }
+            clientTtsCacheRef.current.set(cacheKey, wavData.audioBase64);
+            setLoadingVoice(false);
+            setVoiceNote('');
+            setVoiceSource('gemini');
+            await playWavWithLipSync(wavData.audioBase64, token, {
+              text: cleaned,
+              lang,
+              ml: optionalMl,
+            });
+            return;
+          }
+          if (typeof wavData.notice === 'string' && wavData.notice) {
+            setVoiceNote(wavData.notice);
+          }
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' || speakTokenRef.current !== token) {
+          setLoadingVoice(false);
+          return;
+        }
+      }
     }
 
     if (speakTokenRef.current !== token) return;

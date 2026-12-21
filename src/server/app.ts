@@ -1523,7 +1523,7 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    const cacheKey = `${voice.geminiVoice}|${voice.gender}|${language}|${spokenText}`;
+    const cacheKey = `${voice.id}|${language}|${spokenText}`;
     const cachedPcm = ttsPcmCache.get(cacheKey);
     if (cachedPcm) {
       ttsPcmCache.delete(cacheKey);
@@ -1716,7 +1716,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
     }
 
     // Cache by voice persona + language + text so switching/failover reuses cached clips
-    const cacheKey = `${voice.geminiVoice}|${voice.gender}|${language}|${spokenText}`;
+    const cacheKey = `${voice.id}|${language}|${spokenText}`;
     const cached = ttsCache.get(cacheKey);
     if (cached) {
       ttsCache.delete(cacheKey);
@@ -1726,6 +1726,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
         mimeType: cached.mimeType,
         voiceId: voice.id,
         model: voice.geminiModel,
+        voiceSource: 'gemini',
         language,
         cached: true,
       });

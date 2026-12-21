@@ -21,25 +21,42 @@ export const DEFAULT_VOICE_MODEL_ID = 'studio:Kore';
 export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
   {
     id: 'studio:Kore',
-    label: 'Meera · Indian Woman Teacher (Recommended)',
+    label: 'Meera · Indian Female Teacher (Natural HD)',
     shortLabel: 'Meera (Indian)',
-    description: 'Expressive, lifelike Indian English female school teacher with warm Kerala cadence.',
+    description: 'Warm, expressive Indian English female school teacher from Kerala.',
     engine: 'gemini-studio',
     geminiModel: 'gemini-3.8-flash-tts',
     geminiVoice: 'Kore',
     accent: 'Indian English (en-IN)',
     gender: 'female',
     enStyle:
-      'Warm, gentle, genuinely human-like Indian English female primary-school teacher from Kerala, South India. Natural soft Indian English accent and melodic classroom cadence, clear pronunciation of numbers and rupees, caring smile in the voice, calm and encouraging Grade 5 pacing.',
+      'Speak as an authentic, warm, smiling Indian English female Grade 5 school teacher from Kerala, India. Natural South Indian English accent and melodic classroom intonation, soft conversational rhythm, gentle pauses between math steps, caring warmth — never monotone or robotic.',
     mlStyle:
-      'Warm, caring Kerala Malayalam female school teacher speaking naturally with gentle tone and clear, slightly slow pronunciation suitable for a 10-year-old student.',
-    pitchHint: 1.03,
-    rateHint: 0.93,
+      'Speak as a warm, caring Kerala Malayalam female school teacher talking naturally to a 10-year-old girl with gentle tone, soft smile, and clear conversational pacing.',
+    pitchHint: 1.0,
+    rateHint: 0.96,
+  },
+  {
+    id: 'studio:Zephyr',
+    label: 'Ananya · Indian Female Teacher (Bright HD)',
+    shortLabel: 'Ananya (Indian)',
+    description: 'Cheerful, upbeat Indian English female teacher voice.',
+    engine: 'gemini-studio',
+    geminiModel: 'gemini-3.8-flash-tts',
+    geminiVoice: 'Zephyr',
+    accent: 'Indian English (en-IN)',
+    gender: 'female',
+    enStyle:
+      'Speak as a cheerful, approachable young Indian English female teacher from India. Natural Indian English accent, bright warm smile in the voice, lively human phrasing when explaining examples, never robotic or flat.',
+    mlStyle:
+      'Speak as a bright, friendly Kerala Malayalam female teacher speaking naturally and warmly to a Grade 5 student.',
+    pitchHint: 1.02,
+    rateHint: 0.97,
   },
   {
     id: 'lite:Kore',
-    label: 'Meera Lite · Indian English Female (Fast)',
-    shortLabel: 'Meera Lite',
+    label: 'Meera Fast · Indian Female (Low Latency)',
+    shortLabel: 'Meera Fast',
     description: 'Fast Indian English female teacher voice with gentle pacing.',
     engine: 'gemini-lite',
     geminiModel: 'gemini-3.8-flash-lite-tts',
@@ -47,49 +64,32 @@ export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
     accent: 'Indian English (en-IN)',
     gender: 'female',
     enStyle:
-      'Warm, calm, genuinely human-like Indian English female Grade 5 mathematics teacher from Kerala. Clear Indian English accent, soft smile in the voice, gentle natural pauses between math steps, encouraging and patient.',
+      'Warm, calm, genuinely human Indian English female Grade 5 mathematics teacher from Kerala. Clear Indian English accent, soft smile in the voice, gentle natural pauses between math steps.',
     mlStyle:
-      'Warm, natural Kerala Malayalam female school teacher speaking gently, clearly, and slightly slowly so a Grade 5 student can easily understand every word.',
-    pitchHint: 1.03,
-    rateHint: 0.93,
+      'Warm, natural Kerala Malayalam female school teacher speaking gently and clearly to a Grade 5 student.',
+    pitchHint: 1.0,
+    rateHint: 0.96,
   },
   {
     id: 'lite:Zephyr',
-    label: 'Ananya · Indian English Female (Bright)',
-    shortLabel: 'Ananya (Bright)',
-    description: 'Cheerful, upbeat Indian English female teacher voice.',
+    label: 'Ananya Fast · Indian Female (Low Latency)',
+    shortLabel: 'Ananya Fast',
+    description: 'Fast cheerful Indian English female teacher voice.',
     engine: 'gemini-lite',
     geminiModel: 'gemini-3.8-flash-lite-tts',
     geminiVoice: 'Zephyr',
     accent: 'Indian English (en-IN)',
     gender: 'female',
     enStyle:
-      'Cheerful, bright, approachable young Indian English female teacher. Clear Indian English cadence, enthusiastic when explaining math examples, warm and supportive.',
+      'Cheerful, bright, approachable Indian English female teacher. Clear Indian English cadence, warm and supportive.',
     mlStyle:
       'Bright, friendly Kerala Malayalam female teacher speaking clearly and warmly to a Grade 5 student.',
-    pitchHint: 1.08,
-    rateHint: 0.96,
-  },
-  {
-    id: 'studio:Zephyr',
-    label: 'Ananya HD · Studio Bright Female',
-    shortLabel: 'Ananya HD',
-    description: 'Studio-grade bright, lively Indian English female voice.',
-    engine: 'gemini-studio',
-    geminiModel: 'gemini-3.8-flash-tts',
-    geminiVoice: 'Zephyr',
-    accent: 'Indian English (en-IN)',
-    gender: 'female',
-    enStyle:
-      'Lively, warm, studio-quality Indian English female math mentor. Natural human phrasing, slight pauses before key math formulas, encouraging and bright.',
-    mlStyle:
-      'Lively, warm Kerala Malayalam female teacher speaking clearly with gentle pacing for a young learner.',
-    pitchHint: 1.08,
-    rateHint: 0.95,
+    pitchHint: 1.02,
+    rateHint: 0.97,
   },
   {
     id: 'lite:Puck',
-    label: 'Arjun · Indian English Male (Friendly)',
+    label: 'Arjun · Indian English Male Teacher',
     shortLabel: 'Arjun (Male)',
     description: 'Friendly, encouraging Indian English male teacher voice.',
     engine: 'gemini-lite',
@@ -98,24 +98,24 @@ export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
     accent: 'Indian English (en-IN)',
     gender: 'male',
     enStyle:
-      'Friendly, patient Indian English male Grade 5 mathematics teacher. Clear diction, warm encouraging tone, steady classroom pacing.',
+      'Friendly, patient Indian English male Grade 5 mathematics teacher. Clear Indian diction, warm encouraging tone, steady classroom pacing.',
     mlStyle:
       'Friendly, calm Kerala Malayalam male teacher speaking clearly and gently to a Grade 5 student.',
-    pitchHint: 0.96,
-    rateHint: 0.94,
+    pitchHint: 0.98,
+    rateHint: 0.96,
   },
   {
     id: 'browser:en-IN',
-    label: 'Browser Voice (Offline / Instant)',
-    shortLabel: 'Browser Voice',
+    label: 'Device Voice (Offline Fallback)',
+    shortLabel: 'Device Voice',
     description: 'Uses your device built-in Indian English / Malayalam speech voice.',
     engine: 'browser',
     accent: 'Device built-in',
     gender: 'female',
     enStyle: '',
     mlStyle: '',
-    pitchHint: 1.05,
-    rateHint: 0.94,
+    pitchHint: 1.0,
+    rateHint: 0.96,
   },
 ];
 
@@ -134,7 +134,10 @@ export function cleanTextForSpeech(input: string, lang: 'en-IN' | 'ml-IN'): stri
     .replace(/`+/g, '')
     .replace(/#+\s*/g, '')
     .replace(/[•·]/g, ', ')
+    // Avoid doubling punctuation like "!." or "?." when collapsing newlines
+    .replace(/([.!?।])\s*\n+/g, '$1 ')
     .replace(/\n+/g, '. ')
+    .replace(/:\s+/g, ', ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
@@ -184,10 +187,12 @@ export function cleanTextForSpeech(input: string, lang: 'en-IN' | 'ml-IN'): stri
 }
 
 const FEMALE_VOICE_HINT =
-  /\b(female|woman|neerja|heera|veena|lekha|priya|aditi|raveena|kalpana|swara|aarti|kavya|meera|ananya|shruti|sobhana|isha|tara|divya|nisha|asha|geeta|pooja|anita|samantha|aria|jenny|zira|karen|moira|tessa|fiona|victoria|ava|allison|susan|sonia|libby|natasha|google uk english female|google us english)\b/i;
+  /\b(female|woman|neerja|heera|veena|lekha|priya|aditi|raveena|kalpana|swara|aarti|kavya|meera|ananya|shruti|sobhana|isha|tara|divya|nisha|asha|geeta|pooja|anita|samantha|aria|jenny|karen|moira|tessa|fiona|victoria|ava|allison|susan|sonia|libby|natasha|google uk english female|google us english)\b/i;
 
 const MALE_VOICE_HINT =
   /\b(male|man|ravi|prabhat|rishi|mohan|hemant|madhur|arjun|midhun|david|mark|george|daniel|alex|fred|tom|oliver|james|ryan|guy|christopher|eric|roger|steffan|brian|william|connor|sam)\b/i;
+
+const ROBOTIC_VOICE_HINT = /\b(espeak|festival|mbrola|microsoft zira|microsoft david|kal_diphone)\b/i;
 
 export function pickPreferredBrowserVoice(
   voices: SpeechSynthesisVoice[],
@@ -203,14 +208,20 @@ export function pickPreferredBrowserVoice(
   const isSamePrefix = (v: SpeechSynthesisVoice) =>
     v.lang.toLowerCase().startsWith(`${langPrefix}-`) || v.lang.toLowerCase() === langPrefix;
   const isNaturalQuality = (v: SpeechSynthesisVoice) =>
-    /\b(natural|neural|online|enhanced|premium|google)\b/i.test(v.name);
+    /\b(natural|neural|online|enhanced|premium|google)\b/i.test(v.name) && !ROBOTIC_VOICE_HINT.test(v.name);
   const isIndianNamed = (v: SpeechSynthesisVoice) =>
-    /\b(india|indian|neerja|heera|veena|lekha|priya|aditi|raveena|kalpana|swara|aarti|kavya|meera|sobhana|shruti)\b/i.test(
+    /\b(india|indian|neerja|heera|veena|lekha|priya|aditi|raveena|kalpana|swara|aarti|kavya|meera|sobhana|shruti|en-in|ml-in)\b/i.test(
       `${v.name} ${v.lang}`,
     );
 
   const rankSort = (list: SpeechSynthesisVoice[]) =>
-    [...list].sort((a, b) => Number(isNaturalQuality(b)) - Number(isNaturalQuality(a)));
+    [...list].sort((a, b) => {
+      const aScore =
+        (isIndianNamed(a) ? 4 : 0) + (isNaturalQuality(a) ? 2 : 0) - (ROBOTIC_VOICE_HINT.test(a.name) ? 5 : 0);
+      const bScore =
+        (isIndianNamed(b) ? 4 : 0) + (isNaturalQuality(b) ? 2 : 0) - (ROBOTIC_VOICE_HINT.test(b.name) ? 5 : 0);
+      return bScore - aScore;
+    });
 
   if (preferredGender === 'female') {
     const isFemale = (v: SpeechSynthesisVoice) =>
@@ -223,8 +234,8 @@ export function pickPreferredBrowserVoice(
       rankSort(voices.filter((v) => isExactLang(v) && isNotMale(v)))[0] ||
       rankSort(voices.filter((v) => isSamePrefix(v) && isFemale(v)))[0] ||
       rankSort(voices.filter((v) => isSamePrefix(v) && isNotMale(v)))[0] ||
-      voices.find(isExactLang) ||
-      voices.find(isSamePrefix)
+      rankSort(voices.filter(isExactLang))[0] ||
+      rankSort(voices.filter(isSamePrefix))[0]
     );
   }
 
@@ -234,7 +245,7 @@ export function pickPreferredBrowserVoice(
     rankSort(voices.filter((v) => isExactLang(v) && isMale(v)))[0] ||
     rankSort(voices.filter((v) => isExactLang(v)))[0] ||
     rankSort(voices.filter((v) => isSamePrefix(v) && isMale(v)))[0] ||
-    voices.find(isSamePrefix)
+    rankSort(voices.filter(isSamePrefix))[0]
   );
 }
 
