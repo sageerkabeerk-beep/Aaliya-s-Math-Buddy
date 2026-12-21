@@ -55,9 +55,16 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
     dueDate: new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10),
   });
   const [notice, setNotice] = useState('');
+  const [noticeTone, setNoticeTone] = useState<'success' | 'error'>('success');
+  const [savingAi, setSavingAi] = useState(false);
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
+
+  const showNotice = (msg: string, tone: 'success' | 'error' = 'success') => {
+    setNotice(msg);
+    setNoticeTone(tone);
+  };
 
   const loadAll = async () => {
     try {
@@ -126,34 +133,57 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
   };
 
   const handleSaveAi = async () => {
+    setSavingAi(true);
     setNotice('');
-    const res = await authFetch('/api/admin/ai-config', {
-      method: 'PATCH',
-      body: JSON.stringify(aiForm),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setNotice(data.error || 'Unable to save AI teacher settings.');
-      return;
+    try {
+      const payload: AiConfig = {
+        ...aiForm,
+        voiceName: resolveVoiceModel(aiForm.voiceName).id,
+        systemPromptAddon: aiForm.systemPromptAddon ?? '',
+      };
+      const res = await authFetch('/api/admin/ai-config', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data.error || 'Unable to save AI teacher settings.', 'error');
+        return;
+      }
+      setAiForm(payload);
+      showNotice('AI teacher settings saved permanently in Appwrite.', 'success');
+      onSettingsUpdated();
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Unable to save AI teacher settings.',
+        'error',
+      );
+    } finally {
+      setSavingAi(false);
     }
-    setNotice('AI teacher settings saved permanently in Appwrite.');
-    onSettingsUpdated();
   };
 
   const handleSaveSettings = async () => {
     if (!settingsForm) return;
     setNotice('');
-    const res = await authFetch('/api/admin/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(settingsForm),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setNotice(data.error || 'Unable to save global settings.');
-      return;
+    try {
+      const res = await authFetch('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify(settingsForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data.error || 'Unable to save global settings.', 'error');
+        return;
+      }
+      showNotice('Global application settings updated.', 'success');
+      onSettingsUpdated();
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Unable to save global settings.',
+        'error',
+      );
     }
-    setNotice('Global application settings updated.');
-    onSettingsUpdated();
   };
 
   const handleAssignHomework = async (e: React.FormEvent) => {
@@ -263,7 +293,13 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
       </div>
 
       {notice && (
-        <div className="px-4 py-2.5 rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-sm text-teal-900 dark:text-teal-200">
+        <div
+          className={`px-4 py-2.5 rounded-lg border text-sm ${
+            noticeTone === 'error'
+              ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+              : 'bg-teal-50 dark:bg-teal-950/40 border-teal-200 dark:border-teal-800 text-teal-900 dark:text-teal-200'
+          }`}
+        >
           {notice}
         </div>
       )}
@@ -517,9 +553,10 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
           <button
             type="button"
             onClick={handleSaveAi}
-            className="px-5 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800"
+            disabled={savingAi}
+            className="px-5 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50"
           >
-            Save AI Teacher Configuration
+            {savingAi ? 'Saving...' : 'Save AI Teacher Configuration'}
           </button>
         </div>
       )}

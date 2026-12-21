@@ -527,11 +527,11 @@ app.get('/api/chat/:chapterId', requireAuth, async (req: AuthRequest, res: Respo
     const list = await tablesDB.listRows(databaseId, COLLECTIONS.chatMessages, [
       Query.equal('studentId', studentId),
       Query.equal('chapterId', chapterId),
-      Query.orderAsc('$createdAt'),
-      Query.limit(50),
+      Query.orderDesc('$createdAt'),
+      Query.limit(60),
     ]);
     res.json({
-      messages: list.rows.map((m) => {
+      messages: [...list.rows].reverse().map((m) => {
         const d = m as unknown as Record<string, unknown>;
         return {
           id: String(d['$id']),
@@ -2282,13 +2282,13 @@ app.patch(
 );
 
 const aiConfigSchema = z.object({
-  teacherName: z.string().trim().min(2).max(60),
+  teacherName: z.string().trim().min(2).max(80),
   avatarStyle: z.enum(['classic_teal', 'warm_amber', 'academic_slate']),
   voiceName: z.string().trim().min(2).max(40),
-  personality: z.string().trim().min(10).max(500),
-  englishRatioPct: z.number().int().min(70).max(100),
+  personality: z.string().trim().min(2).max(1000),
+  englishRatioPct: z.coerce.number().int().min(70).max(100),
   malayalamAssistEnabled: z.boolean(),
-  systemPromptAddon: z.string().trim().max(1000).default(''),
+  systemPromptAddon: z.string().trim().max(2000).optional().default(''),
 });
 
 app.patch(
@@ -2298,33 +2298,72 @@ app.patch(
   async (req: AuthRequest, res: Response) => {
     const parsed = aiConfigSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid AI teacher configuration.' });
+      const firstIssue = parsed.error.issues[0];
+      res.status(400).json({
+        error: firstIssue
+          ? `Invalid AI teacher setting (${firstIssue.path.join('.') || 'field'}): ${firstIssue.message}`
+          : 'Invalid AI teacher configuration.',
+      });
       return;
     }
     try {
       const { tablesDB, databaseId } = getAdminAppwrite();
-      const updated = await tablesDB.updateRow(
-        databaseId,
-        COLLECTIONS.aiConfigurations,
-        'default',
-        {
-          ...parsed.data,
-          updatedByUserId: req.appUser!.id,
-          updatedAt: new Date().toISOString(),
-        },
-      );
+      const payload = {
+        ...parsed.data,
+        configKey: 'default',
+        updatedByUserId: req.appUser!.id,
+        updatedAt: new Date().toISOString(),
+      };
+
+      const existingRes = await tablesDB.listRows(databaseId, COLLECTIONS.aiConfigurations, [
+        Query.equal('configKey', 'default'),
+        Query.limit(1),
+      ]);
+      const existingRow = existingRes.rows[0] as Record<string, unknown> | undefined;
+
+      let updated: unknown;
+      if (existingRow?.['$id']) {
+        updated = await tablesDB.updateRow(
+          databaseId,
+          COLLECTIONS.aiConfigurations,
+          String(existingRow['$id']),
+          payload,
+        );
+      } else {
+        try {
+          updated = await tablesDB.createRow(
+            databaseId,
+            COLLECTIONS.aiConfigurations,
+            'default',
+            payload,
+          );
+        } catch (createErr) {
+          if ((createErr as { code?: number })?.code === 409) {
+            updated = await tablesDB.updateRow(
+              databaseId,
+              COLLECTIONS.aiConfigurations,
+              'default',
+              payload,
+            );
+          } else {
+            throw createErr;
+          }
+        }
+      }
+
       invalidateConfigCaches();
       await recordAuditLog({
         actorUserId: req.appUser!.id,
         actorEmail: req.appUser!.email,
         action: 'ai_config_updated',
         targetType: 'ai_configurations',
-        targetId: 'default',
+        targetId: String((updated as Record<string, unknown>)?.['$id'] ?? 'default'),
       });
       res.json({ aiConfig: updated });
     } catch (error) {
       console.error('AI config update error:', error);
-      res.status(500).json({ error: 'Unable to save AI teacher settings.' });
+      const detail = error instanceof Error ? error.message : 'Unable to save AI teacher settings.';
+      res.status(500).json({ error: detail });
     }
   },
 );
@@ -2337,34 +2376,68 @@ app.patch(
     try {
       const { tablesDB, databaseId } = getAdminAppwrite();
       const body = req.body ?? {};
-      const updated = await tablesDB.updateRow(
-        databaseId,
-        COLLECTIONS.applicationSettings,
-        'global',
-        {
-          appName: String(body.appName ?? DEFAULT_SETTINGS.appName).slice(0, 120),
-          schoolName: String(body.schoolName ?? DEFAULT_SETTINGS.schoolName).slice(0, 200),
-          defaultLanguage: body.defaultLanguage === 'ml' ? 'ml' : 'en',
-          monitoringGlobalEnabled: Boolean(body.monitoringGlobalEnabled ?? true),
-          notificationsEnabled: Boolean(body.notificationsEnabled ?? true),
-          maintenanceMode: Boolean(body.maintenanceMode ?? false),
-          dailyScheduleJson: JSON.stringify(body.dailyScheduleJson ?? DEFAULT_SETTINGS.dailyScheduleJson),
-          enabledModulesJson: JSON.stringify(body.enabledModulesJson ?? DEFAULT_SETTINGS.enabledModulesJson),
-          updatedAt: new Date().toISOString(),
-        },
-      );
+      const payload = {
+        settingKey: 'global',
+        appName: String(body.appName ?? DEFAULT_SETTINGS.appName).slice(0, 120),
+        schoolName: String(body.schoolName ?? DEFAULT_SETTINGS.schoolName).slice(0, 200),
+        defaultLanguage: body.defaultLanguage === 'ml' ? 'ml' : 'en',
+        monitoringGlobalEnabled: Boolean(body.monitoringGlobalEnabled ?? true),
+        notificationsEnabled: Boolean(body.notificationsEnabled ?? true),
+        maintenanceMode: Boolean(body.maintenanceMode ?? false),
+        dailyScheduleJson: JSON.stringify(body.dailyScheduleJson ?? DEFAULT_SETTINGS.dailyScheduleJson),
+        enabledModulesJson: JSON.stringify(body.enabledModulesJson ?? DEFAULT_SETTINGS.enabledModulesJson),
+        updatedAt: new Date().toISOString(),
+      };
+
+      const existingRes = await tablesDB.listRows(databaseId, COLLECTIONS.applicationSettings, [
+        Query.equal('settingKey', 'global'),
+        Query.limit(1),
+      ]);
+      const existingRow = existingRes.rows[0] as Record<string, unknown> | undefined;
+
+      let updated: unknown;
+      if (existingRow?.['$id']) {
+        updated = await tablesDB.updateRow(
+          databaseId,
+          COLLECTIONS.applicationSettings,
+          String(existingRow['$id']),
+          payload,
+        );
+      } else {
+        try {
+          updated = await tablesDB.createRow(
+            databaseId,
+            COLLECTIONS.applicationSettings,
+            'global',
+            payload,
+          );
+        } catch (createErr) {
+          if ((createErr as { code?: number })?.code === 409) {
+            updated = await tablesDB.updateRow(
+              databaseId,
+              COLLECTIONS.applicationSettings,
+              'global',
+              payload,
+            );
+          } else {
+            throw createErr;
+          }
+        }
+      }
+
       invalidateConfigCaches();
       await recordAuditLog({
         actorUserId: req.appUser!.id,
         actorEmail: req.appUser!.email,
         action: 'global_settings_updated',
         targetType: 'application_settings',
-        targetId: 'global',
+        targetId: String((updated as Record<string, unknown>)?.['$id'] ?? 'global'),
       });
       res.json({ settings: updated });
     } catch (error) {
       console.error('Settings update error:', error);
-      res.status(500).json({ error: 'Unable to save global settings.' });
+      const detail = error instanceof Error ? error.message : 'Unable to save global settings.';
+      res.status(500).json({ error: detail });
     }
   },
 );

@@ -132,6 +132,8 @@ export function ClassroomView({
   const speakTokenRef = useRef<number>(0);
   const streamAbortRef = useRef<AbortController | null>(null);
   const autoStartedChapterRef = useRef<string | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef<boolean>(true);
   const clientTtsCacheRef = useRef<Map<string, string>>(new Map());
   const clientPcmCacheRef = useRef<Map<string, { pcmBase64: string; sampleRate: number }>>(new Map());
   const pendingSpeakRef = useRef<{ text: string; lang: 'en-IN' | 'ml-IN'; ml?: string } | null>(null);
@@ -296,9 +298,27 @@ export function ClassroomView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const scrollChatToBottom = (force = false) => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    if (!force && !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  };
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    const raf = requestAnimationFrame(() => scrollChatToBottom(false));
+    const timer = window.setTimeout(() => scrollChatToBottom(false), 60);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [messages, loadingChat, showMalayalam]);
+
   useEffect(() => {
     stopSpeaking();
     streamAbortRef.current?.abort();
+    stickToBottomRef.current = true;
     // Auto-activate teacher voice whenever a class/chapter starts
     setVoiceEnabled(true);
     voiceEnabledRef.current = true;
@@ -1348,6 +1368,7 @@ export function ClassroomView({
     if (!text || loadingChat) return;
     setInput('');
     setAttachedPhoto(null);
+    stickToBottomRef.current = true;
     primeAudio();
     await streamTutorTurn({
       chapter: activeChapter,
@@ -1711,7 +1732,15 @@ export function ClassroomView({
           </div>
 
           {/* Messages */}
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <div
+            ref={chatScrollRef}
+            onScroll={() => {
+              const el = chatScrollRef.current;
+              if (!el) return;
+              stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+            }}
+            className="flex-1 overflow-y-auto p-4 space-y-4"
+          >
             {messages.map((m, idx) => (
               <div key={m.id ?? idx} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
                 <div
