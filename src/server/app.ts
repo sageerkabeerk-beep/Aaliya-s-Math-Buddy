@@ -2092,7 +2092,7 @@ function parseRetryMsFromError(error: unknown): number {
 const ttsPcmCache = new Map<string, { pcmBase64: string; sampleRate: number }>();
 const MAX_TTS_PCM_CACHE = 80;
 
-function pcm24kToWavBase64(pcm: Buffer): string {
+function pcm24kToWavBase64(pcm: Buffer, sampleRate = 24000): string {
   const wav = Buffer.alloc(44 + pcm.length);
   wav.write('RIFF', 0);
   wav.writeUInt32LE(36 + pcm.length, 4);
@@ -2100,8 +2100,8 @@ function pcm24kToWavBase64(pcm: Buffer): string {
   wav.writeUInt32LE(16, 16);
   wav.writeUInt16LE(1, 20); // PCM
   wav.writeUInt16LE(1, 22); // mono
-  wav.writeUInt32LE(24000, 24);
-  wav.writeUInt32LE(48000, 28);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
   wav.writeUInt16LE(2, 32);
   wav.writeUInt16LE(16, 34);
   wav.write('data', 36);
@@ -2169,27 +2169,43 @@ async function streamGeminiLiveSpeech(params: {
   language: string;
   gender: 'female' | 'male';
   isAborted: () => boolean;
-  onFirstAudio: () => void;
+  onFirstAudio: (sampleRate: number) => void;
   onAudioChunk: (base64Pcm: string, rawBuf: Buffer) => void;
-}): Promise<Buffer[]> {
+}): Promise<{ pcmChunks: Buffer[]; sampleRate: number }> {
   const liveAi = getGeminiLiveClient();
   const pcmChunks: Buffer[] = [];
+  let pendingBatch: Buffer[] = [];
+  let pendingBytes = 0;
+  let emittedBatchCount = 0;
+  let detectedSampleRate = 24000;
   let sentStart = false;
   let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
   const langLabel = getLanguageNameByTtsCode(params.language);
   const sysPrompt = params.language.toLowerCase().startsWith('ml')
-    ? `You are a pure Malayalam text-to-speech reader in a warm Kerala ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word, starting immediately. Never add greetings, extra words, or commentary.`
+    ? `You are a pure Malayalam text-to-speech reader in a warm Kerala ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word at a natural lively classroom pace, starting immediately. Never add greetings, extra words, or commentary.`
     : params.language.toLowerCase().startsWith('en')
-      ? `You are a pure text-to-speech reader in a warm, natural Indian English ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word, starting immediately. Never reply, greet, or add extra words.`
-      : `You are a pure ${langLabel} text-to-speech reader in a warm, natural ${params.gender} Grade 5 school teacher voice. Speak ONLY the exact text provided by the user word-for-word in natural ${langLabel}, starting immediately. Never reply, translate, greet, or add extra words.`;
+      ? `You are a pure text-to-speech reader in a warm, natural Indian English ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word at a natural lively classroom pace, starting immediately. Never reply, greet, or add extra words.`
+      : `You are a pure ${langLabel} text-to-speech reader in a warm, natural ${params.gender} Grade 5 school teacher voice. Speak ONLY the exact text provided by the user word-for-word in natural ${langLabel} at a natural lively pace, starting immediately. Never reply, translate, greet, or add extra words.`;
+
+  const flushBatch = () => {
+    if (pendingBytes === 0) return;
+    const merged = pendingBatch.length === 1 ? pendingBatch[0]! : Buffer.concat(pendingBatch);
+    pendingBatch = [];
+    pendingBytes = 0;
+    emittedBatchCount += 1;
+    params.onAudioChunk(merged.toString('base64'), merged);
+  };
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (err?: unknown) => {
       if (settled) return;
       settled = true;
       clearTimeout(firstAudioTimer);
       clearTimeout(overallTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (!err && sentStart) flushBatch();
       try {
         session?.close();
       } catch {
@@ -2199,13 +2215,20 @@ async function streamGeminiLiveSpeech(params: {
       else resolve();
     };
 
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        finish(sentStart ? undefined : new Error('Gemini Live TTS stalled'));
+      }, 10_000);
+    };
+
     const firstAudioTimer = setTimeout(() => {
       if (!sentStart) finish(new Error('Gemini Live TTS first-audio timeout'));
-    }, 5500);
+    }, 4200);
 
     const overallTimer = setTimeout(() => {
       finish(sentStart ? undefined : new Error('Gemini Live TTS overall timeout'));
-    }, 24_000);
+    }, 45_000);
 
     liveAi.live
       .connect({
@@ -2226,14 +2249,26 @@ async function streamGeminiLiveSpeech(params: {
             }
             for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
+                const rawBuf = Buffer.from(part.inlineData.data, 'base64');
+                if (rawBuf.length === 0) continue;
                 if (!sentStart) {
+                  const rateMatch = /rate=(\d+)/i.exec(part.inlineData.mimeType ?? '');
+                  if (rateMatch && Number(rateMatch[1]) >= 8000) {
+                    detectedSampleRate = Number(rateMatch[1]);
+                  }
                   sentStart = true;
                   clearTimeout(firstAudioTimer);
-                  params.onFirstAudio();
+                  params.onFirstAudio(detectedSampleRate);
                 }
-                const rawBuf = Buffer.from(part.inlineData.data, 'base64');
+                resetIdleTimer();
                 pcmChunks.push(rawBuf);
-                params.onAudioChunk(part.inlineData.data, rawBuf);
+                pendingBatch.push(rawBuf);
+                pendingBytes += rawBuf.length;
+                // First burst flushes fast (~4800 bytes = 100ms), then coalesce to ~200ms (9600 bytes) to eliminate SSE jitter
+                const batchTarget = emittedBatchCount === 0 ? 4800 : 9600;
+                if (pendingBytes >= batchTarget) {
+                  flushBatch();
+                }
               }
             }
             if (msg.serverContent?.turnComplete) {
@@ -2260,11 +2295,11 @@ async function streamGeminiLiveSpeech(params: {
       .catch(finish);
   });
 
-  return pcmChunks;
+  return { pcmChunks, sampleRate: detectedSampleRate };
 }
 
 const ttsSchema = z.object({
-  text: z.string().trim().min(1).max(1600),
+  text: z.string().trim().min(1).max(3600),
   language: z
     .string()
     .trim()
@@ -2284,8 +2319,11 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
   }
 
   let clientClosed = false;
+  req.on('aborted', () => {
+    clientClosed = true;
+  });
   res.on('close', () => {
-    if (!res.writableEnded) {
+    if (!res.writableFinished) {
       clientClosed = true;
     }
   });
@@ -2358,16 +2396,16 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
     const liveBlocked = (ttsModelCooldownUntil.get('gemini-4-live') ?? 0) > now;
     if (liveVoiceName && !liveBlocked && !clientClosed) {
       try {
-        const pcmChunks = await streamGeminiLiveSpeech({
+        const { pcmChunks, sampleRate } = await streamGeminiLiveSpeech({
           spokenText,
           voiceName: liveVoiceName,
           language,
           gender: voice.gender,
           isAborted: () => clientClosed,
-          onFirstAudio: () => {
+          onFirstAudio: (detectedRate) => {
             streamedAnyAudio = true;
             sendEvent('start', {
-              sampleRate: 24000,
+              sampleRate: detectedRate,
               format: 'pcm_s16le',
               model: 'gemini-4-live',
               voiceId: voice.id,
@@ -2383,14 +2421,14 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
         if (streamedAnyAudio) {
           if (!clientClosed && pcmChunks.length > 0) {
             const combined = Buffer.concat(pcmChunks);
-            if (combined.length > 0 && combined.length < 2_200_000) {
+            if (combined.length > 0 && combined.length < 3_200_000) {
               if (ttsPcmCache.size >= MAX_TTS_PCM_CACHE) {
                 const oldest = ttsPcmCache.keys().next().value;
                 if (oldest) ttsPcmCache.delete(oldest);
               }
               ttsPcmCache.set(cacheKey, {
                 pcmBase64: combined.toString('base64'),
-                sampleRate: 24000,
+                sampleRate,
               });
             }
           }
@@ -2603,7 +2641,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
     const liveBlocked = (ttsModelCooldownUntil.get('gemini-4-live') ?? 0) > Date.now();
     if (liveVoiceName && !liveBlocked) {
       try {
-        const pcmChunks = await streamGeminiLiveSpeech({
+        const { pcmChunks, sampleRate } = await streamGeminiLiveSpeech({
           spokenText,
           voiceName: liveVoiceName,
           language,
@@ -2613,7 +2651,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
           onAudioChunk: () => {},
         });
         if (pcmChunks.length > 0) {
-          const wavB64 = pcm24kToWavBase64(Buffer.concat(pcmChunks));
+          const wavB64 = pcm24kToWavBase64(Buffer.concat(pcmChunks), sampleRate);
           if (ttsCache.size >= MAX_TTS_CACHE) {
             const oldestKey = ttsCache.keys().next().value;
             if (oldestKey) ttsCache.delete(oldestKey);

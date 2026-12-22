@@ -42,6 +42,7 @@ import {
   cleanTextForSpeech,
   pickPreferredBrowserVoice,
   resolveVoiceModel,
+  splitSpeechSegments,
   VOICE_MODEL_OPTIONS,
 } from '../lib/voice-models.ts';
 import {
@@ -718,7 +719,7 @@ export function ClassroomView({
       // ignore
     }
 
-    const chunks = splitIntoSpeechChunks(speakable, 170);
+    const chunks = splitIntoSpeechChunks(speakable, 150);
     let pulseTimer = 0;
     const stopPulse = () => {
       window.clearInterval(pulseTimer);
@@ -746,7 +747,9 @@ export function ClassroomView({
         await new Promise<void>((resolve) => {
           const utter = new SpeechSynthesisUtterance(chunk);
           utter.lang = preferred?.lang || lang;
-          utter.rate = lang.toLowerCase().startsWith('en') ? voiceModel.rateHint : 0.92;
+          utter.rate = lang.toLowerCase().startsWith('en')
+            ? Math.max(0.98, voiceModel.rateHint)
+            : 0.98;
           utter.pitch = voiceModel.gender === 'female' ? 1.01 : 0.98;
           if (preferred) utter.voice = preferred;
 
@@ -757,8 +760,8 @@ export function ClassroomView({
             window.clearTimeout(safetyTimer);
             resolve();
           };
-          // Guard against Chrome silently hanging without firing onend
-          const safetyTimer = window.setTimeout(finish, Math.max(4000, chunk.length * 140));
+          // Guard against Chrome silently hanging without firing onend (allow slower Indic voices to finish)
+          const safetyTimer = window.setTimeout(finish, Math.max(5500, chunk.length * 220));
 
           utter.onstart = () => {
             if (speakTokenRef.current !== token) return;
@@ -932,11 +935,97 @@ export function ClassroomView({
     }
   };
 
+  type SharedAudioTimeline = {
+    nextStartTime: number;
+    started: boolean;
+    analyser: AnalyserNode | null;
+    dataArray: Uint8Array<ArrayBuffer> | null;
+    meterRunning: boolean;
+    lastSource: AudioBufferSourceNode | null;
+  };
+
+  const createAudioTimeline = (): SharedAudioTimeline => ({
+    nextStartTime: 0,
+    started: false,
+    analyser: null,
+    dataArray: null,
+    meterRunning: false,
+    lastSource: null,
+  });
+
+  const ensureTimelineMeter = (ctx: AudioContext, timeline: SharedAudioTimeline, token: number) => {
+    if (!timeline.analyser) {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.65;
+      timeline.dataArray = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      analyser.connect(ctx.destination);
+      timeline.analyser = analyser;
+    }
+    if (!timeline.meterRunning && timeline.analyser && timeline.dataArray) {
+      timeline.meterRunning = true;
+      const node = timeline.analyser;
+      const buf = timeline.dataArray;
+      const tick = () => {
+        if (speakTokenRef.current !== token) {
+          speechLevelRef.current = 0;
+          return;
+        }
+        node.getByteTimeDomainData(buf);
+        let sumSq = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const norm = (buf[i]! - 128) / 128;
+          sumSq += norm * norm;
+        }
+        speechLevelRef.current = Math.min(1, Math.sqrt(sumSq / buf.length) * 3.8);
+        rafMeterRef.current = requestAnimationFrame(tick);
+      };
+      tick();
+    }
+    return timeline.analyser;
+  };
+
+  const waitForAudioTimelineTail = async (
+    timeline: SharedAudioTimeline,
+    token: number,
+  ): Promise<void> => {
+    const ctx = audioCtxRef.current;
+    const tailSource = timeline.lastSource;
+    if (tailSource && ctx && speakTokenRef.current === token) {
+      const remainingMs = Math.max(0, (timeline.nextStartTime - ctx.currentTime) * 1000);
+      await new Promise<void>((resolve) => {
+        const t = window.setTimeout(resolve, remainingMs + 60);
+        const prev = tailSource.onended;
+        tailSource.onended = (ev) => {
+          if (typeof prev === 'function') prev.call(tailSource, ev);
+          window.clearTimeout(t);
+          resolve();
+        };
+      });
+    }
+    cancelAnimationFrame(rafMeterRef.current);
+    speechLevelRef.current = 0;
+    if (timeline.analyser) {
+      try {
+        timeline.analyser.disconnect();
+      } catch {
+        // ignore
+      }
+      timeline.analyser = null;
+    }
+    timeline.meterRunning = false;
+    if (speakTokenRef.current === token) {
+      setIsSpeaking(false);
+    }
+  };
+
   const playPcmBase64Gapless = async (
     pcmBase64: string,
     sampleRate: number,
     token: number,
     metaForRetry: { text: string; lang: string; ml?: string },
+    timeline?: SharedAudioTimeline,
+    waitForTail = true,
   ): Promise<boolean> => {
     const AudioContextCtor =
       window.AudioContext ||
@@ -975,55 +1064,36 @@ export function ClassroomView({
       channel[i] = view.getInt16(i * 2, true) / 32768;
     }
 
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 512;
-    analyser.smoothingTimeConstant = 0.65;
-    const dataArray = new Uint8Array(analyser.frequencyBinCount);
-    analyser.connect(ctx.destination);
-
+    const tl = timeline ?? createAudioTimeline();
+    const node = ensureTimelineMeter(ctx, tl, token);
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
-    source.connect(analyser);
-    scheduledSourcesRef.current = [source];
+    source.connect(node);
+
+    const startAt =
+      tl.started && tl.nextStartTime > ctx.currentTime + 0.015
+        ? tl.nextStartTime
+        : ctx.currentTime + 0.03;
+
+    tl.started = true;
+    tl.nextStartTime = startAt + audioBuffer.duration;
+    tl.lastSource = source;
+    scheduledSourcesRef.current.push(source);
+    source.onended = () => {
+      scheduledSourcesRef.current = scheduledSourcesRef.current.filter((s) => s !== source);
+    };
 
     setAudioBlocked(false);
     setIsSpeaking(true);
+    source.start(startAt);
 
-    const updateMeter = () => {
-      if (speakTokenRef.current !== token) {
-        speechLevelRef.current = 0;
-        return;
-      }
-      analyser.getByteTimeDomainData(dataArray);
-      let sumSq = 0;
-      for (let i = 0; i < dataArray.length; i++) {
-        const norm = (dataArray[i]! - 128) / 128;
-        sumSq += norm * norm;
-      }
-      speechLevelRef.current = Math.min(1, Math.sqrt(sumSq / dataArray.length) * 3.8);
-      rafMeterRef.current = requestAnimationFrame(updateMeter);
-    };
-    updateMeter();
-
-    await new Promise<void>((resolve) => {
-      source.onended = () => {
-        cancelAnimationFrame(rafMeterRef.current);
-        speechLevelRef.current = 0;
-        scheduledSourcesRef.current = scheduledSourcesRef.current.filter((s) => s !== source);
-        if (speakTokenRef.current === token) setIsSpeaking(false);
-        try {
-          analyser.disconnect();
-        } catch {
-          // ignore
-        }
-        resolve();
-      };
-      source.start(ctx.currentTime + 0.02);
-    });
+    if (waitForTail) {
+      await waitForAudioTimelineTail(tl, token);
+    }
     return true;
   };
 
-  // Progressive low-latency SSE raw PCM streaming player with jitter buffer & chunk coalescing
+  // Progressive low-latency SSE raw PCM streaming player with generous jitter buffer & gapless segment pipelining
   const streamGeminiPcm = async (
     cleaned: string,
     lang: string,
@@ -1031,6 +1101,8 @@ export function ClassroomView({
     cacheKey: string,
     token: number,
     optionalMl?: string,
+    sharedTimeline?: SharedAudioTimeline,
+    waitForTail = true,
   ): Promise<'played' | 'blocked' | 'rate_limited' | 'server_fallback' | 'fallback'> => {
     const abortCtrl = new AbortController();
     ttsAbortRef.current = abortCtrl;
@@ -1063,56 +1135,23 @@ export function ClassroomView({
       return 'fallback';
     }
 
+    const tl = sharedTimeline ?? createAudioTimeline();
     let sampleRate = 24000;
     let receivedAnyAudio = false;
-    let nextStartTime = 0;
-    let startedScheduling = false;
     let carryByte: number | null = null;
     let blockedByAutoplay = false;
     const pendingParts: Uint8Array[] = [];
     let pendingByteLen = 0;
     const collectedBytes: Uint8Array[] = [];
     let totalCollectedLen = 0;
-    let analyser: AnalyserNode | null = null;
-    let dataArray: Uint8Array<ArrayBuffer> | null = null;
-    let lastSource: AudioBufferSourceNode | null = null;
-    let meterRunning = false;
-
-    const ensureAnalyser = () => {
-      if (!ctx || analyser) return analyser;
-      analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0.65;
-      dataArray = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
-      analyser.connect(ctx.destination);
-      return analyser;
-    };
-
-    const startMeter = () => {
-      if (meterRunning || !analyser || !dataArray) return;
-      meterRunning = true;
-      const node = analyser;
-      const buf = dataArray;
-      const tick = () => {
-        if (speakTokenRef.current !== token) {
-          speechLevelRef.current = 0;
-          return;
-        }
-        node.getByteTimeDomainData(buf);
-        let sumSq = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const norm = (buf[i]! - 128) / 128;
-          sumSq += norm * norm;
-        }
-        speechLevelRef.current = Math.min(1, Math.sqrt(sumSq / buf.length) * 3.8);
-        rafMeterRef.current = requestAnimationFrame(tick);
-      };
-      tick();
-    };
 
     const flushPendingPcm = async (force = false) => {
       if (speakTokenRef.current !== token) return;
-      const minBytes = startedScheduling ? 7200 : 6400; // ~133ms pre-buffer then ~150ms frames
+      // 300ms pre-buffer on cold start, 250ms frames during steady playback, or faster 120ms if feeding an already-playing timeline
+      const bytesPerSec = sampleRate * 2;
+      const initialTarget = tl.started ? Math.round(bytesPerSec * 0.14) : Math.round(bytesPerSec * 0.30);
+      const steadyTarget = Math.round(bytesPerSec * 0.25);
+      const minBytes = tl.started ? steadyTarget : initialTarget;
       if (!force && pendingByteLen < minBytes) return;
       if (pendingByteLen === 0 && carryByte === null) return;
 
@@ -1145,7 +1184,7 @@ export function ClassroomView({
       if (ctx.state === 'suspended' && !blockedByAutoplay) {
         await Promise.race([
           ctx.resume().catch(() => {}),
-          new Promise<void>((r) => setTimeout(r, 140)),
+          new Promise<void>((r) => setTimeout(r, 160)),
         ]);
       }
       if (speakTokenRef.current !== token) return;
@@ -1161,41 +1200,37 @@ export function ClassroomView({
         channel[i] = view.getInt16(i * 2, true) / 32768;
       }
 
-      // Smooth 2ms edge fade-in when starting fresh or recovering from a network stall
-      const isFreshOrUnderrun = !startedScheduling || nextStartTime <= ctx.currentTime + 0.015;
+      // Smooth 3ms edge fade-in only on initial start or genuine underrun recovery
+      const isFreshOrUnderrun = !tl.started || tl.nextStartTime <= ctx.currentTime + 0.01;
       if (isFreshOrUnderrun) {
-        const fadeSamples = Math.min(48, sampleCount);
+        const fadeSamples = Math.min(Math.round(sampleRate * 0.003), sampleCount);
         for (let i = 0; i < fadeSamples; i++) {
           channel[i] = channel[i]! * (i / fadeSamples);
         }
       }
 
-      const node = ensureAnalyser();
+      const node = ensureTimelineMeter(ctx, tl, token);
       const source = ctx.createBufferSource();
       source.buffer = audioBuffer;
-      if (node) source.connect(node);
-      else source.connect(ctx.destination);
+      source.connect(node);
 
       const startAt = isFreshOrUnderrun
-        ? ctx.currentTime + (startedScheduling ? 0.02 : 0.045)
-        : nextStartTime;
-      startedScheduling = true;
+        ? ctx.currentTime + (tl.started ? 0.05 : 0.075)
+        : tl.nextStartTime;
+      tl.started = true;
       source.start(startAt);
-      nextStartTime = startAt + audioBuffer.duration;
-      lastSource = source;
+      tl.nextStartTime = startAt + audioBuffer.duration;
+      tl.lastSource = source;
       scheduledSourcesRef.current.push(source);
       source.onended = () => {
         scheduledSourcesRef.current = scheduledSourcesRef.current.filter((s) => s !== source);
       };
 
-      if (!meterRunning) {
-        setLoadingVoice(false);
-        setAudioBlocked(false);
-        setVoiceNote('');
-        setVoiceSource('gemini');
-        setIsSpeaking(true);
-        startMeter();
-      }
+      setLoadingVoice(false);
+      setAudioBlocked(false);
+      setVoiceNote('');
+      setVoiceSource('gemini');
+      setIsSpeaking(true);
     };
 
     const enqueuePcmBytes = async (chunkBytes: Uint8Array) => {
@@ -1226,18 +1261,23 @@ export function ClassroomView({
       if (done) break;
       sseBuf += decoder.decode(value, { stream: true });
 
-      const frames = sseBuf.split('\n\n');
+      const frames = sseBuf.split(/\r?\n\r?\n/);
       sseBuf = frames.pop() ?? '';
 
       for (const frame of frames) {
         let eventName = 'message';
         let dataLine = '';
-        for (const line of frame.split('\n')) {
+        for (const line of frame.split(/\r?\n/)) {
           if (line.startsWith('event:')) eventName = line.slice(6).trim();
           else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
         }
         if (!dataLine) continue;
-        const payload = JSON.parse(dataLine);
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(dataLine) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
         if (eventName === 'start') {
           if (typeof payload.sampleRate === 'number' && payload.sampleRate > 0) {
             sampleRate = payload.sampleRate;
@@ -1264,15 +1304,17 @@ export function ClassroomView({
     if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
 
     if (!receivedAnyAudio || shouldFallback) {
-      cancelAnimationFrame(rafMeterRef.current);
-      speechLevelRef.current = 0;
       setLoadingVoice(false);
+      if (waitForTail && !tl.started) {
+        cancelAnimationFrame(rafMeterRef.current);
+        speechLevelRef.current = 0;
+      }
       if (fallbackRateLimited) return 'rate_limited';
       return shouldFallback ? 'server_fallback' : 'fallback';
     }
 
     // Cache full PCM for instant replay on "Speak aloud"
-    if (totalCollectedLen > 0 && totalCollectedLen < 2_200_000) {
+    if (totalCollectedLen > 0 && totalCollectedLen < 3_200_000) {
       const mergedAll = new Uint8Array(totalCollectedLen);
       let offset = 0;
       for (const c of collectedBytes) {
@@ -1283,7 +1325,7 @@ export function ClassroomView({
       for (let i = 0; i < mergedAll.length; i += 0x8000) {
         bin += String.fromCharCode(...mergedAll.subarray(i, i + 0x8000));
       }
-      if (clientPcmCacheRef.current.size >= 36) {
+      if (clientPcmCacheRef.current.size >= 60) {
         const oldest = clientPcmCacheRef.current.keys().next().value;
         if (oldest) clientPcmCacheRef.current.delete(oldest);
       }
@@ -1301,32 +1343,8 @@ export function ClassroomView({
       return 'blocked';
     }
 
-    // Wait for the final scheduled chunk to finish playing
-    const tailSource = lastSource as AudioBufferSourceNode | null;
-    if (tailSource && ctx && speakTokenRef.current === token) {
-      const remainingMs = Math.max(0, (nextStartTime - ctx.currentTime) * 1000);
-      await new Promise<void>((resolve) => {
-        const t = window.setTimeout(resolve, remainingMs + 50);
-        const prev = tailSource.onended;
-        tailSource.onended = (ev) => {
-          if (typeof prev === 'function') prev.call(tailSource, ev);
-          window.clearTimeout(t);
-          resolve();
-        };
-      });
-    }
-
-    cancelAnimationFrame(rafMeterRef.current);
-    speechLevelRef.current = 0;
-    if (analyser) {
-      try {
-        analyser.disconnect();
-      } catch {
-        // ignore
-      }
-    }
-    if (speakTokenRef.current === token) {
-      setIsSpeaking(false);
+    if (waitForTail) {
+      await waitForAudioTimelineTail(tl, token);
     }
     return 'played';
   };
@@ -1339,13 +1357,14 @@ export function ClassroomView({
   ): Promise<void> => {
     const cleaned = text.trim();
     if (!cleaned || speakTokenRef.current !== token) return;
-    const chunks = splitIntoSpeechChunks(cleanTextForSpeech(cleaned, lang) || cleaned, 160);
+    const speakableFull = cleanTextForSpeech(cleaned, lang, 3600) || cleaned;
+    const chunks = splitIntoSpeechChunks(speakableFull, 150);
     activeSpeechInfoRef.current = {
       fullText: cleaned,
       chunks,
       currentChunkIndex: 0,
       startedAtMs: Date.now(),
-      estimatedDurationMs: Math.max(2500, cleaned.length * 62),
+      estimatedDurationMs: Math.max(2500, speakableFull.length * 60),
     };
     const model = resolveVoiceModel(selectedVoiceIdRef.current);
 
@@ -1355,103 +1374,162 @@ export function ClassroomView({
       return;
     }
 
-    const cacheKey = `${model.id}|${lang}|${cleanTextForSpeech(cleaned, lang)}`;
-
-    // 1. Instant client-side PCM cache hit (<10ms!)
-    const cachedPcm = clientPcmCacheRef.current.get(cacheKey);
-    if (cachedPcm) {
-      setVoiceNote('');
-      setVoiceSource('gemini');
-      await playPcmBase64Gapless(cachedPcm.pcmBase64, cachedPcm.sampleRate, token, {
-        text: cleaned,
-        lang,
-        ml: optionalMl,
-      });
-      return;
-    }
-
-    // 2. Instant client-side WAV cache hit (<10ms!)
-    const clientCached = clientTtsCacheRef.current.get(cacheKey);
-    if (clientCached) {
-      setVoiceNote('');
-      setVoiceSource('gemini');
-      await playWavWithLipSync(clientCached, token, { text: cleaned, lang, ml: optionalMl });
-      return;
-    }
-
-    // 3. Primary path: live Gemini streaming PCM (buffered to avoid chunk choppiness)
+    const segments = splitSpeechSegments(speakableFull, 240, 380);
+    const sharedTimeline = createAudioTimeline();
     let skipSpeakFallback = false;
-    setLoadingVoice(true);
-    try {
-      const outcome = await streamGeminiPcm(cleaned, lang, model.id, cacheKey, token, optionalMl);
-      if (outcome === 'played' || outcome === 'blocked' || speakTokenRef.current !== token) {
-        return;
-      }
-      skipSpeakFallback = outcome === 'rate_limited' || outcome === 'server_fallback';
-    } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError' || speakTokenRef.current !== token) {
-        setLoadingVoice(false);
-        return;
-      }
-    }
 
-    // 4. Secondary Gemini path: complete WAV via /api/tts/speak (only on SSE transport failure)
-    if (!skipSpeakFallback && speakTokenRef.current === token) {
-      const abortCtrl = new AbortController();
-      ttsAbortRef.current = abortCtrl;
-      const timeoutId = window.setTimeout(() => abortCtrl.abort(), 9000);
-      try {
-        const wavRes = await authFetch('/api/tts/speak', {
-          method: 'POST',
-          signal: abortCtrl.signal,
-          body: JSON.stringify({
-            text: cleaned,
-            language: lang,
-            voiceId: model.id,
-            subjectLanguageClass: isLanguageImmersion,
-          }),
-        });
-        window.clearTimeout(timeoutId);
-        if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
-        if (wavRes.ok && speakTokenRef.current === token) {
-          const wavData = await wavRes.json();
-          if (typeof wavData.audioBase64 === 'string' && wavData.audioBase64) {
-            if (clientTtsCacheRef.current.size >= 36) {
-              const oldest = clientTtsCacheRef.current.keys().next().value;
-              if (oldest) clientTtsCacheRef.current.delete(oldest);
-            }
-            clientTtsCacheRef.current.set(cacheKey, wavData.audioBase64);
-            setLoadingVoice(false);
-            setVoiceNote('');
-            setVoiceSource('gemini');
-            await playWavWithLipSync(wavData.audioBase64, token, {
-              text: cleaned,
-              lang,
-              ml: optionalMl,
-            });
-            return;
-          }
-          if (typeof wavData.notice === 'string' && wavData.notice) {
-            setVoiceNote(wavData.notice);
-          }
-        }
-      } catch (err) {
-        window.clearTimeout(timeoutId);
-        if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
-        if (speakTokenRef.current !== token) {
-          setLoadingVoice(false);
+    for (let idx = 0; idx < segments.length; idx++) {
+      if (speakTokenRef.current !== token) return;
+      const segText = segments[idx]!;
+      const segCacheKey = `${model.id}|${lang}|${segText}`;
+      const isLast = idx === segments.length - 1;
+
+      // 1. Instant client-side PCM cache hit (<10ms) — schedules seamlessly onto sharedTimeline
+      const cachedPcm = clientPcmCacheRef.current.get(segCacheKey);
+      if (cachedPcm) {
+        setVoiceNote('');
+        setVoiceSource('gemini');
+        const played = await playPcmBase64Gapless(
+          cachedPcm.pcmBase64,
+          cachedPcm.sampleRate,
+          token,
+          { text: cleaned, lang, ml: optionalMl },
+          sharedTimeline,
+          false,
+        );
+        if (!played || speakTokenRef.current !== token) {
+          if (sharedTimeline.started) await waitForAudioTimelineTail(sharedTimeline, token);
           return;
         }
-        if ((err as { name?: string })?.name !== 'AbortError') {
-          // Fall through to browser speech fallback
+        if (isLast) {
+          await waitForAudioTimelineTail(sharedTimeline, token);
+          return;
+        }
+        continue;
+      }
+
+      // 2. Primary path: pipelined live Gemini streaming PCM (prefetch next segment while current plays!)
+      if (!sharedTimeline.started) setLoadingVoice(true);
+      let outcome: 'played' | 'blocked' | 'rate_limited' | 'server_fallback' | 'fallback' = 'fallback';
+      try {
+        outcome = await streamGeminiPcm(
+          segText,
+          lang,
+          model.id,
+          segCacheKey,
+          token,
+          optionalMl,
+          sharedTimeline,
+          false,
+        );
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' || speakTokenRef.current !== token) {
+          setLoadingVoice(false);
+          if (sharedTimeline.started) await waitForAudioTimelineTail(sharedTimeline, token);
+          return;
         }
       }
+
+      if (speakTokenRef.current !== token) return;
+      if (outcome === 'blocked') {
+        if (sharedTimeline.started) await waitForAudioTimelineTail(sharedTimeline, token);
+        return;
+      }
+
+      if (outcome === 'played') {
+        if (isLast) {
+          await waitForAudioTimelineTail(sharedTimeline, token);
+          return;
+        }
+        continue;
+      }
+
+      skipSpeakFallback = outcome === 'rate_limited' || outcome === 'server_fallback';
+
+      // Wait for any previously buffered WebAudio segments to finish before fallback takes over
+      if (sharedTimeline.started) {
+        await waitForAudioTimelineTail(sharedTimeline, token);
+        if (speakTokenRef.current !== token) return;
+      }
+
+      const remainingText = segments.slice(idx).join(' ');
+
+      // 3. Secondary Gemini path: WAV via /api/tts/speak (only on SSE transport failure)
+      if (!skipSpeakFallback) {
+        const wavCacheKey = `${model.id}|${lang}|${remainingText}`;
+        const clientCached = clientTtsCacheRef.current.get(wavCacheKey);
+        if (clientCached) {
+          setVoiceNote('');
+          setVoiceSource('gemini');
+          await playWavWithLipSync(clientCached, token, {
+            text: cleaned,
+            lang,
+            ml: optionalMl,
+          });
+          return;
+        }
+
+        const abortCtrl = new AbortController();
+        ttsAbortRef.current = abortCtrl;
+        const timeoutId = window.setTimeout(() => abortCtrl.abort(), 9000);
+        try {
+          const wavRes = await authFetch('/api/tts/speak', {
+            method: 'POST',
+            signal: abortCtrl.signal,
+            body: JSON.stringify({
+              text: remainingText,
+              language: lang,
+              voiceId: model.id,
+              subjectLanguageClass: isLanguageImmersion,
+            }),
+          });
+          window.clearTimeout(timeoutId);
+          if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
+          if (wavRes.ok && speakTokenRef.current === token) {
+            const wavData = await wavRes.json();
+            if (typeof wavData.audioBase64 === 'string' && wavData.audioBase64) {
+              if (clientTtsCacheRef.current.size >= 36) {
+                const oldest = clientTtsCacheRef.current.keys().next().value;
+                if (oldest) clientTtsCacheRef.current.delete(oldest);
+              }
+              clientTtsCacheRef.current.set(wavCacheKey, wavData.audioBase64);
+              setLoadingVoice(false);
+              setVoiceNote('');
+              setVoiceSource('gemini');
+              await playWavWithLipSync(wavData.audioBase64, token, {
+                text: cleaned,
+                lang,
+                ml: optionalMl,
+              });
+              return;
+            }
+            if (typeof wavData.notice === 'string' && wavData.notice) {
+              setVoiceNote(wavData.notice);
+            }
+          }
+        } catch (err) {
+          window.clearTimeout(timeoutId);
+          if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
+          if (speakTokenRef.current !== token) {
+            setLoadingVoice(false);
+            return;
+          }
+          if ((err as { name?: string })?.name !== 'AbortError') {
+            // Fall through to browser speech fallback
+          }
+        }
+      }
+
+      if (speakTokenRef.current !== token) return;
+      setLoadingVoice(false);
+      setVoiceSource('browser');
+      await speakWithBrowserFallback(remainingText, lang, token);
+      return;
     }
 
-    if (speakTokenRef.current !== token) return;
-    setLoadingVoice(false);
-    setVoiceSource('browser');
-    await speakWithBrowserFallback(cleaned, lang, token);
+    if (sharedTimeline.started) {
+      await waitForAudioTimelineTail(sharedTimeline, token);
+    }
   };
 
   const speakText = async (

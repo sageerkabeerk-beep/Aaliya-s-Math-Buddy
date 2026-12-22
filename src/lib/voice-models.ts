@@ -152,7 +152,7 @@ export function getVoiceStyleForLanguage(
   return `Speak as a warm, caring, smiling ${genderWord} Grade 5 ${label} school teacher talking naturally to a 10-year-old student in clear, fluent ${label} with gentle conversational pacing — never monotone or robotic.`;
 }
 
-export function cleanTextForSpeech(input: string, lang: string): string {
+export function cleanTextForSpeech(input: string, lang: string, maxChars = 3600): string {
   let out = input
     .replace(/\*\*/g, '')
     .replace(/__/g, '')
@@ -209,8 +209,8 @@ export function cleanTextForSpeech(input: string, lang: string): string {
   }
 
   const normalized = out.replace(/\s{2,}/g, ' ').trim();
-  if (normalized.length <= 650) return normalized;
-  const slice = normalized.slice(0, 650);
+  if (normalized.length <= maxChars) return normalized;
+  const slice = normalized.slice(0, maxChars);
   const lastStop = Math.max(
     slice.lastIndexOf('. '),
     slice.lastIndexOf('! '),
@@ -218,7 +218,60 @@ export function cleanTextForSpeech(input: string, lang: string): string {
     slice.lastIndexOf('। '),
     slice.lastIndexOf('॥ '),
   );
-  return (lastStop > 180 ? slice.slice(0, lastStop + 1) : slice).trim();
+  return (lastStop > Math.floor(maxChars * 0.4) ? slice.slice(0, lastStop + 1) : slice).trim();
+}
+
+/**
+ * Split cleaned speech text into natural 1-3 sentence segments so the first audio starts quickly
+ * while longer explanations pipeline smoothly without socket timeouts or truncation.
+ */
+export function splitSpeechSegments(
+  cleanedText: string,
+  firstSegmentMax = 240,
+  nextSegmentMax = 380,
+): string[] {
+  const text = cleanedText.trim();
+  if (!text) return [];
+  if (text.length <= firstSegmentMax) return [text];
+
+  const rawSentences = text.match(/[^.!?।॥؟]+[.!?।॥؟]+|[^.!?।॥؟]+$/g) ?? [text];
+  const segments: string[] = [];
+  let current = '';
+
+  const flush = () => {
+    const t = current.trim();
+    if (t) segments.push(t);
+    current = '';
+  };
+
+  for (const sRaw of rawSentences) {
+    const s = sRaw.trim();
+    if (!s) continue;
+    const limit = segments.length === 0 ? firstSegmentMax : nextSegmentMax;
+    if (current && `${current} ${s}`.length > limit) {
+      flush();
+    }
+    if (!current && s.length > limit) {
+      // Split overly long single sentence on commas/semicolons
+      const subParts = s.split(/(?<=[,;:])\s+/);
+      let subBuf = '';
+      for (const part of subParts) {
+        const subLimit = segments.length === 0 ? firstSegmentMax : nextSegmentMax;
+        if (subBuf && `${subBuf} ${part}`.length > subLimit) {
+          segments.push(subBuf.trim());
+          subBuf = part;
+        } else {
+          subBuf = subBuf ? `${subBuf} ${part}` : part;
+        }
+      }
+      if (subBuf.trim()) current = subBuf.trim();
+    } else {
+      current = current ? `${current} ${s}` : s;
+    }
+  }
+  flush();
+
+  return segments.length > 0 ? segments : [text];
 }
 
 const FEMALE_VOICE_HINT =
