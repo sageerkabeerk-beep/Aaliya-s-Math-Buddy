@@ -68,6 +68,10 @@ export function AdminConsoleView({
   const [notice, setNotice] = useState('');
   const [noticeTone, setNoticeTone] = useState<'success' | 'error'>('success');
   const [savingAi, setSavingAi] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [studentNameDrafts, setStudentNameDrafts] = useState<Record<string, string>>({});
+  const [studentGradeDrafts, setStudentGradeDrafts] = useState<Record<string, string>>({});
+  const [savingStudentId, setSavingStudentId] = useState<string | null>(null);
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
@@ -86,12 +90,19 @@ export function AdminConsoleView({
       if (ovRes.ok) {
         const ov = await ovRes.json();
         setCounts(ov.counts);
-        setStudents(ov.students ?? []);
+        const loadedStudents: StudentProfile[] = ov.students ?? [];
+        setStudents(loadedStudents);
+        setStudentNameDrafts(
+          Object.fromEntries(loadedStudents.map((s) => [s.id, s.fullName])),
+        );
+        setStudentGradeDrafts(
+          Object.fromEntries(loadedStudents.map((s) => [s.id, s.grade])),
+        );
         setRecentActivity(ov.recentActivity ?? []);
         if (ov.aiConfig) setAiForm(ov.aiConfig);
         if (ov.settings) setSettingsForm(ov.settings);
-        if ((ov.students ?? [])[0] && !hwForm.studentId) {
-          setHwForm((p) => ({ ...p, studentId: ov.students[0].id }));
+        if (loadedStudents[0] && !hwForm.studentId) {
+          setHwForm((p) => ({ ...p, studentId: loadedStudents[0]!.id }));
         }
       }
       if (uRes.ok) {
@@ -174,26 +185,80 @@ export function AdminConsoleView({
     }
   };
 
+  const handleSaveStudentName = async (student: StudentProfile) => {
+    const nextName = (studentNameDrafts[student.id] ?? student.fullName).trim();
+    const nextGrade = (studentGradeDrafts[student.id] ?? student.grade).trim();
+    if (!nextName) {
+      showNotice('Student name cannot be empty.', 'error');
+      return;
+    }
+    setSavingStudentId(student.id);
+    setNotice('');
+    try {
+      const res = await authFetch(`/api/admin/students/${student.id}/assign`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          fullName: nextName,
+          ...(nextGrade ? { grade: nextGrade } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data.error || 'Unable to update student name.', 'error');
+        return;
+      }
+      const updatedStudent: StudentProfile = data.student ?? {
+        ...student,
+        fullName: nextName,
+        grade: nextGrade || student.grade,
+      };
+      setStudents((prev) => prev.map((s) => (s.id === student.id ? updatedStudent : s)));
+      setStudentNameDrafts((prev) => ({ ...prev, [student.id]: updatedStudent.fullName }));
+      setStudentGradeDrafts((prev) => ({ ...prev, [student.id]: updatedStudent.grade }));
+      showNotice(`Updated student profile to "${updatedStudent.fullName}".`, 'success');
+      onSettingsUpdated();
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Unable to update student name.',
+        'error',
+      );
+    } finally {
+      setSavingStudentId(null);
+    }
+  };
+
   const handleSaveSettings = async () => {
     if (!settingsForm) return;
+    if (!settingsForm.appName.trim()) {
+      showNotice('Application name cannot be empty.', 'error');
+      return;
+    }
+    setSavingSettings(true);
     setNotice('');
     try {
       const res = await authFetch('/api/admin/settings', {
         method: 'PATCH',
-        body: JSON.stringify(settingsForm),
+        body: JSON.stringify({
+          ...settingsForm,
+          appName: settingsForm.appName.trim(),
+          schoolName: settingsForm.schoolName.trim(),
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showNotice(data.error || 'Unable to save global settings.', 'error');
+        showNotice(data.error || 'Unable to save application settings.', 'error');
         return;
       }
-      showNotice('Global application settings updated.', 'success');
+      if (data.settings) setSettingsForm(data.settings);
+      showNotice('Application and school settings updated.', 'success');
       onSettingsUpdated();
     } catch (err) {
       showNotice(
-        err instanceof Error ? err.message : 'Unable to save global settings.',
+        err instanceof Error ? err.message : 'Unable to save application settings.',
         'error',
       );
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -281,10 +346,10 @@ export function AdminConsoleView({
           ['subjects', 'Subjects & Chapters'],
           ['users', 'Accounts & RBAC'],
           ['homework', 'Assign Homework'],
+          ['settings', isSuperAdmin ? 'Settings & Names' : 'App & Student Names'],
           ...(isSuperAdmin
             ? ([
                 ['ai', 'AI Teacher'],
-                ['settings', 'Global Settings'],
                 ['audit', 'Audit Logs'],
               ] as const)
             : []),
@@ -459,7 +524,7 @@ export function AdminConsoleView({
           <textarea
             required
             rows={3}
-            placeholder="Instructions for Aaliya..."
+            placeholder={`Instructions for ${students.find((s) => s.id === hwForm.studentId)?.fullName ?? 'student'}...`}
             value={hwForm.instructions}
             onChange={(e) => setHwForm((p) => ({ ...p, instructions: e.target.value }))}
             className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
@@ -573,67 +638,166 @@ export function AdminConsoleView({
         </div>
       )}
 
-      {tab === 'settings' && isSuperAdmin && settingsForm && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-6 space-y-4 max-w-2xl">
-          <h2 className="font-display font-semibold text-base">Global Application Settings</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Application Name</label>
-              <input
-                type="text"
-                value={settingsForm.appName}
-                onChange={(e) => setSettingsForm((p) => p ? { ...p, appName: e.target.value } : p)}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
-              />
+      {tab === 'settings' && (
+        <div className="space-y-6 max-w-3xl">
+          {settingsForm && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-6 space-y-4">
+              <div>
+                <h2 className="font-display font-semibold text-base">Application &amp; School Branding</h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Updates the app name shown in the navigation bar, browser title, sign-in modal, and footer.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="admin-app-name" className="block text-xs text-slate-500 mb-1">
+                    Application Name
+                  </label>
+                  <input
+                    id="admin-app-name"
+                    type="text"
+                    maxLength={80}
+                    value={settingsForm.appName}
+                    onChange={(e) => setSettingsForm((p) => (p ? { ...p, appName: e.target.value } : p))}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="admin-school-name" className="block text-xs text-slate-500 mb-1">
+                    School Name
+                  </label>
+                  <input
+                    id="admin-school-name"
+                    type="text"
+                    maxLength={140}
+                    value={settingsForm.schoolName}
+                    onChange={(e) => setSettingsForm((p) => (p ? { ...p, schoolName: e.target.value } : p))}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                  />
+                </div>
+              </div>
+              {isSuperAdmin && (
+                <div className="space-y-2 text-sm pt-1">
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={settingsForm.monitoringGlobalEnabled}
+                      onChange={(e) =>
+                        setSettingsForm((p) => (p ? { ...p, monitoringGlobalEnabled: e.target.checked } : p))
+                      }
+                    />
+                    Enable global learning activity monitoring
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={settingsForm.notificationsEnabled}
+                      onChange={(e) =>
+                        setSettingsForm((p) => (p ? { ...p, notificationsEnabled: e.target.checked } : p))
+                      }
+                    />
+                    Enable lesson and assessment notifications
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={settingsForm.maintenanceMode}
+                      onChange={(e) =>
+                        setSettingsForm((p) => (p ? { ...p, maintenanceMode: e.target.checked } : p))
+                      }
+                    />
+                    Maintenance mode
+                  </label>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={handleSaveSettings}
+                disabled={savingSettings}
+                className="px-5 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50"
+              >
+                {savingSettings ? 'Saving...' : 'Save App & School Name'}
+              </button>
             </div>
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">School Name</label>
-              <input
-                type="text"
-                value={settingsForm.schoolName}
-                onChange={(e) => setSettingsForm((p) => p ? { ...p, schoolName: e.target.value } : p)}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
-              />
-            </div>
-          </div>
-          <div className="space-y-2 text-sm">
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={settingsForm.monitoringGlobalEnabled}
-                onChange={(e) => setSettingsForm((p) => p ? { ...p, monitoringGlobalEnabled: e.target.checked } : p)}
-              />
-              Enable global learning activity monitoring
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={settingsForm.notificationsEnabled}
-                onChange={(e) => setSettingsForm((p) => p ? { ...p, notificationsEnabled: e.target.checked } : p)}
-              />
-              Enable lesson and assessment notifications
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={settingsForm.maintenanceMode}
-                onChange={(e) => setSettingsForm((p) => p ? { ...p, maintenanceMode: e.target.checked } : p)}
-              />
-              Maintenance mode
-            </label>
-          </div>
-          <button
-            type="button"
-            onClick={handleSaveSettings}
-            className="px-5 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800"
-          >
-            Save Global Settings
-          </button>
+          )}
 
-          <form
-            onSubmit={handleChangePassword}
-            className="pt-5 mt-5 border-t border-slate-200 dark:border-slate-800 space-y-3"
-          >
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-6 space-y-4">
+            <div>
+              <h2 className="font-display font-semibold text-base">Student Profile Names</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Rename any student profile. The AI teacher, classroom greeting, and progress reports use this name immediately.
+              </p>
+            </div>
+            {students.length === 0 ? (
+              <p className="text-sm text-slate-500">No student profiles found yet.</p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {students.map((s) => {
+                  const draftName = studentNameDrafts[s.id] ?? s.fullName;
+                  const draftGrade = studentGradeDrafts[s.id] ?? s.grade;
+                  const unchanged =
+                    draftName.trim() === s.fullName && draftGrade.trim() === s.grade;
+                  return (
+                    <div
+                      key={s.id}
+                      className="py-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,0.8fr)_auto] gap-3 items-end"
+                    >
+                      <div>
+                        <label
+                          htmlFor={`student-name-${s.id}`}
+                          className="block text-xs text-slate-500 mb-1"
+                        >
+                          Student Name
+                        </label>
+                        <input
+                          id={`student-name-${s.id}`}
+                          type="text"
+                          maxLength={80}
+                          value={draftName}
+                          onChange={(e) =>
+                            setStudentNameDrafts((prev) => ({ ...prev, [s.id]: e.target.value }))
+                          }
+                          className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor={`student-grade-${s.id}`}
+                          className="block text-xs text-slate-500 mb-1"
+                        >
+                          Class / Grade
+                        </label>
+                        <input
+                          id={`student-grade-${s.id}`}
+                          type="text"
+                          maxLength={40}
+                          value={draftGrade}
+                          onChange={(e) =>
+                            setStudentGradeDrafts((prev) => ({ ...prev, [s.id]: e.target.value }))
+                          }
+                          className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={savingStudentId === s.id || unchanged || !draftName.trim()}
+                        onClick={() => handleSaveStudentName(s)}
+                        className="px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {savingStudentId === s.id ? 'Saving...' : 'Save Name'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {isSuperAdmin && (
+            <form
+              onSubmit={handleChangePassword}
+              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-6 space-y-3"
+            >
             <h3 className="font-display font-semibold text-sm">Change My Account Password</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Updates the password for your signed-in Appwrite account ({currentUser.email}). Leave current password blank only if you signed up with Google OAuth.
@@ -672,6 +836,7 @@ export function AdminConsoleView({
               {changingPassword ? 'Updating...' : 'Update Password'}
             </button>
           </form>
+          )}
         </div>
       )}
 

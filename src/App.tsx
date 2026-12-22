@@ -90,6 +90,29 @@ export default function App() {
         if (Array.isArray(metaData.dailySchedule)) {
           setDailySchedule(metaData.dailySchedule);
         }
+        if (metaData.appName || metaData.schoolName) {
+          setSettings((prev) =>
+            prev ?? {
+              settingKey: 'global',
+              appName: metaData.appName ?? "Aaliya's Math Buddy",
+              schoolName: metaData.schoolName ?? 'The Oxford School, Trivandrum, Kerala',
+              defaultLanguage: 'en',
+              dailyScheduleJson: Array.isArray(metaData.dailySchedule) ? metaData.dailySchedule : [],
+              monitoringGlobalEnabled: true,
+              notificationsEnabled: true,
+              maintenanceMode: Boolean(metaData.maintenanceMode),
+              enabledModulesJson: metaData.enabledModules ?? {
+                classroom3d: true,
+                visualDemos: true,
+                voiceTutor: true,
+                malayalamAssist: true,
+                assessments: true,
+                parentPortal: true,
+                monitoring: true,
+              },
+            },
+          );
+        }
         if (metaData.teacherName) {
           setAiConfig((prev) =>
             prev ?? {
@@ -233,6 +256,12 @@ export default function App() {
   const appName = settings?.appName ?? "Aaliya's Math Buddy";
   const completedChapters = progress.filter((p) => p.status === 'completed').length;
   const unreadNotifs = notifications.filter((n) => !n.isRead).length;
+
+  useEffect(() => {
+    if (typeof document !== 'undefined' && appName) {
+      document.title = appName;
+    }
+  }, [appName]);
   const isFloatingAssistantMode =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('mode') === 'floating-assistant';
@@ -730,6 +759,7 @@ export default function App() {
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={syncSession}
+        appName={appName}
         serverAppwriteConfigured={serverAppwriteConfigured && isAppwriteClientConfigured}
         recoveryParams={recoveryParams}
         onClearRecovery={() => setRecoveryParams(null)}

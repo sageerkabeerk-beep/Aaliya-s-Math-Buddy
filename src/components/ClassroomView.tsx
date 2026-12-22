@@ -676,11 +676,10 @@ export function ClassroomView({
       }
       requestAnimationFrame(() => scrollChatToBottom(true));
       if (voiceEnabledRef.current) {
-        const chapterBrief = activeChapter.summary ? ` ${activeChapter.summary}` : '';
-        const welcomeBack = subjectLang
-          ? subjectLang.welcomeBack(studentName, activeChapter.chapterNumber, activeChapter.title, savedStep, stepLabel)
-          : `Hello ${studentName}! Welcome back to Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}.${chapterBrief} Today we are continuing Step ${savedStep}, ${stepLabel}.`;
-        void speakText(welcomeBack, lessonTtsLang, undefined);
+        const continueLine = subjectLang
+          ? subjectLang.resumeLine(studentName, savedStep, stepLabel, activeChapter.title)
+          : `Continuing Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}, Step ${savedStep}: ${stepLabel}.`;
+        void speakText(continueLine, lessonTtsLang, undefined);
       }
       return;
     }
@@ -2000,7 +1999,7 @@ export function ClassroomView({
 
     const ackLine = subjectLang
       ? subjectLang.raiseHandAck(studentName)
-      : `Yes, ${studentName}! I am listening. What would you like to ask?`;
+      : 'I am listening. What is your question?';
     if (voiceEnabledRef.current) {
       await speakText(ackLine, lessonTtsLang, undefined, true);
     }
@@ -2144,8 +2143,8 @@ export function ClassroomView({
               snapshot.remainingSpeechText || '',
             )
           : snapshot.remainingSpeechText
-            ? `Great! Let's continue right from where we paused. ${snapshot.remainingSpeechText}`
-            : `Welcome back, ${studentName}! Continuing Step ${snapshot.lessonStep}: ${snapshot.unfinishedQuestion || snapshot.topic}.`;
+            ? `Let's continue right from where we paused. ${snapshot.remainingSpeechText}`
+            : `Continuing Step ${snapshot.lessonStep}: ${snapshot.unfinishedQuestion || snapshot.topic}.`;
         void speakText(resumeLine, lessonTtsLang, undefined, true);
       }
     }
@@ -2828,14 +2827,14 @@ export function ClassroomView({
         message:
           nextStep === 6
             ? subjectLang
-              ? `We completed the lesson steps for Chapter ${activeChapter.chapterNumber}. Open Step 6 (Doubt Clearing) ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script) by asking: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?"`
-              : `We have finished teaching the core concepts. Please open Step 6 (Doubt Clearing) naturally like a real teacher by asking: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?"`
+              ? `We completed the core lesson steps for Chapter ${activeChapter.chapterNumber}. Open Step 6 (Doubt Clearing) ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script) without any greeting opener by asking: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?"`
+              : `We have finished teaching the core concepts. Open Step 6 (Doubt Clearing) directly without any greeting opener by asking: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?"`
             : subjectLang
-              ? `Congratulate ${studentName} warmly ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script) on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard in ${subjectLang.englishName}, and begin teaching Step ${nextStep} in ${subjectLang.englishName} with a friendly question. Do NOT speak English.`
-              : `Greet ${studentName} warmly on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard, and begin teaching Step ${nextStep} with a friendly question.`,
+              ? `Briefly praise progress (NO greeting such as Hello, Namaste, Namaskaram, Vanakkam, or Welcome) ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script) on mastering Step ${activeStep}, introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard in ${subjectLang.englishName}, and begin teaching Step ${nextStep} in ${subjectLang.englishName} with one friendly question. Do NOT speak English.`
+              : `Praise ${studentName} briefly (NO greeting such as Hello, Hi, Good morning, or Welcome) on mastering Step ${activeStep}, smoothly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard, and begin teaching Step ${nextStep} with one friendly question.`,
         forceMalayalam: false,
         lessonStep: nextStep,
-        isAutoStart: true,
+        isAutoStart: false,
         doubtSession: nextStep === 6,
       });
     } catch (err) {

@@ -1447,7 +1447,9 @@ async function prepareTutorContext(params: {
   const hasRemedial = Array.isArray(params.remedialTopics) && params.remedialTopics.length > 0;
 
   const stepStageGuide: Record<number, string> = {
-    1: 'Stage 1 (Class Opening): Greet warmly, introduce subject & chapter, explain today’s learning goals, connect with previously learned concepts, and spark curiosity with one friendly question.',
+    1: params.isAutoStart
+      ? 'Stage 1 (Class Opening): Greet warmly, introduce subject & chapter, explain today’s learning goals, connect with previously learned concepts, and spark curiosity with one friendly question.'
+      : 'Stage 1 (Class Opening Follow-up): Respond directly to the student without repeating any greeting, clarify the opening concept simply, and guide toward Step 2.',
     2: 'Stage 2 (Concept-by-Concept Lesson): Teach one core concept in simple, student-friendly words; unpack any difficult terminology; never rush or skip key ideas; ask a short check question.',
     3: 'Stage 3 (Real-Life Examples & Analogy): Give a practical Indian/Kerala daily-life example, story, or analogy for the concept, then ask the student to connect or explain it in their own words.',
     4: 'Stage 4 (Worked Example — How & Why): Walk through a worked example step by step explaining HOW and WHY each step works (not just the final answer), summarize the takeaway, and invite the student to try a small step.',
@@ -1559,13 +1561,22 @@ FULL LANGUAGE IMMERSION (CRITICAL — HIGHEST PRIORITY):
       ? 'Teach step-by-step like an experienced school teacher: unpack terms simply, use Indian daily-life examples (₹, mangoes, km), explain HOW and WHY every step works (never just the final answer), summarize after a concept, and keep the lesson interactive.'
       : `Teach ${subjectName} step-by-step like an experienced school teacher: unpack terms simply, use relatable Indian/Kerala examples, stories, and analogies, explain HOW and WHY, summarize key points, and keep the class interactive.`;
 
+  const noRepeatGreetingBlock =
+    !params.isAutoStart || qm?.active
+      ? `
+NO REPEATED GREETINGS (CRITICAL):
+- You ALREADY greeted ${studentName} at the beginning of class.
+- NEVER begin your reply with any greeting or salutation ("Hello", "Hi", "Hey", "Good morning", "Good afternoon", "Welcome", "Welcome back", "Namaskaram", "നമസ്കാരം", "नमस्ते", "வணக்கம்", etc.), and do NOT open with "${studentName}!" as a filler greeting.
+- Jump straight into praising/evaluating the answer, explaining the concept clearly, or answering the question directly!`
+      : '';
+
   const systemInstruction = `You are ${teacherName}, an experienced, patient, disciplined yet warm Grade 5 ${subjectName} human school teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
 You are NOT a passive Q&A chatbot — you actively teach, guide step by step, ask questions, check understanding, and take personal responsibility for ${studentName}'s mastery (80%+ required before moving to the next chapter).
 Subject: ${subjectName}. Textbook: ${chapter.textbookTitle || getSubjectPreset(subjectName).defaultTextbook}. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
 Key Chapter Topics: ${chapterConceptsBrief || chapter.summary}.
 ${stepStageGuide[params.lessonStep] ?? `Step ${params.lessonStep}/10`}. ${aiConfig.systemPromptAddon}
 ${teachingExampleHint} Keep each turn focused and conversational (${params.isAutoStart ? `3–4 short ${targetLangDesc} sentences + 3 crisp blackboard points` : '2–3 clear, natural sentences + 2–3 short blackboard steps'}) so voice plays crisply without turning into a long monologue.
-Language rule: ${malayalamLine}${immersionBlock}${startBriefBlock}${remedialBlock}${doubtSessionBlock}${masteryBlock}${doubtBlock}`;
+Language rule: ${malayalamLine}${immersionBlock}${startBriefBlock}${noRepeatGreetingBlock}${remedialBlock}${doubtSessionBlock}${masteryBlock}${doubtBlock}`;
 
   const transcript = [...historyRes.rows]
     .reverse()
@@ -2010,7 +2021,7 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
         rawText ||
         (ctx.subjectLang
           ? ctx.subjectLang.fallbackReply(ctx.studentName)
-          : `Great question, ${ctx.studentName}! Let's work through it on the blackboard.`),
+          : `Let's work through this step by step on the blackboard.`),
       replyMl: '',
       blackboardSteps: [`${ctx.chapter.chapterNumber}: ${ctx.chapter.title}`],
       visualHint: '',
@@ -3378,7 +3389,7 @@ app.post('/api/exam/answer', requireAuth, async (req: AuthRequest, res: Response
           model: TUTOR_MODEL,
           generation_config: FAST_THINKING_CONFIG,
           store: false,
-          system_instruction: `You are a kind, experienced Grade 5 ${session.subject} teacher evaluating ${studentName}'s answer. Never say just "Wrong" or embarrass the student.${subjectLang ? ` Write strictly in ${subjectLang.englishName} (${subjectLang.scriptName} script).` : ''}`,
+          system_instruction: `You are a kind, experienced Grade 5 ${session.subject} teacher evaluating ${studentName}'s answer. Never say just "Wrong" or embarrass the student. Do NOT start with any greeting ("Hello", "Hi", "Namaskaram", etc.); jump straight into evaluating the answer.${subjectLang ? ` Write strictly in ${subjectLang.englishName} (${subjectLang.scriptName} script).` : ''}`,
           input: `Question: ${question.prompt}
 Expected Answer: ${question.expectedAnswer}
 Student Selected: ${studentAns}
@@ -3420,8 +3431,8 @@ Return JSON with feedback (warm praise if right, encouraging guidance if not), m
         feedback:
           parsedFb.feedback ||
           (exactMatch
-            ? `Well done, ${studentName}! That is completely accurate.`
-            : `Good try, ${studentName}! Let's look closely at why another option fits better.`),
+            ? `Well done! That is completely accurate.`
+            : `Good try! Let's look closely at why another option fits better.`),
         mistakeExplanation: exactMatch
           ? ''
           : parsedFb.mistakeExplanation || `"${studentAns}" does not match the rule for ${question.conceptTag}.`,
@@ -3434,7 +3445,7 @@ Return JSON with feedback (warm praise if right, encouraging guidance if not), m
         generation_config: LOW_THINKING_CONFIG,
         store: false,
         system_instruction: `You are an experienced Grade 5 ${session.subject} human teacher grading ${studentName}'s written exam answer accurately and kindly.
-NEVER embarrass the student or simply say "Wrong". Reward partial understanding fairly with partial marks!
+NEVER embarrass the student or simply say "Wrong". Reward partial understanding fairly with partial marks! Do NOT start with any greeting ("Hello", "Hi", "Namaskaram", etc.); jump straight into feedback.
 ${subjectLang ? `Write feedback, mistakeExplanation, and correctExplanation strictly in ${subjectLang.englishName} (${subjectLang.scriptName} script).` : ''}`,
         input: `Question (${question.format}, max ${question.maxMarks} marks): ${question.prompt}
 Concept tested: ${question.conceptTag}
@@ -4377,7 +4388,7 @@ app.patch(
 app.patch(
   '/api/admin/students/:id/assign',
   requireAuth,
-  requireRole('super_admin'),
+  requireRole('super_admin', 'admin'),
   async (req: AuthRequest, res: Response) => {
     const studentId = String(req.params['id'] ?? '').trim();
     if (!studentId) {
@@ -4386,22 +4397,72 @@ app.patch(
     }
     try {
       const { tablesDB, databaseId } = getAdminAppwrite();
+      const isSuper = req.appUser!.role === 'super_admin';
+      const existing = (await tablesDB.getRow(
+        databaseId,
+        COLLECTIONS.studentProfiles,
+        studentId,
+      )) as unknown as Record<string, unknown>;
+
       const updates: Record<string, unknown> = { updatedAt: new Date().toISOString() };
-      if (typeof req.body?.monitoringEnabled === 'boolean') {
+      if (typeof req.body?.fullName === 'string' && req.body.fullName.trim().length > 0) {
+        updates['fullName'] = req.body.fullName.trim().slice(0, 80);
+      }
+      if (typeof req.body?.grade === 'string' && req.body.grade.trim().length > 0) {
+        updates['grade'] = req.body.grade.trim().slice(0, 40);
+      }
+      if (typeof req.body?.school === 'string' && req.body.school.trim().length > 0) {
+        updates['school'] = req.body.school.trim().slice(0, 200);
+      }
+      if (isSuper && typeof req.body?.monitoringEnabled === 'boolean') {
         updates['monitoringEnabled'] = req.body.monitoringEnabled;
       }
-      if (typeof req.body?.parentUserId === 'string') {
+      if (isSuper && typeof req.body?.parentUserId === 'string') {
         updates['parentUserId'] = req.body.parentUserId;
       }
-      if (typeof req.body?.teacherUserId === 'string') {
+      if (isSuper && typeof req.body?.teacherUserId === 'string') {
         updates['teacherUserId'] = req.body.teacherUserId;
       }
+
       const updated = await tablesDB.updateRow(
         databaseId,
         COLLECTIONS.studentProfiles,
         studentId,
         updates,
       );
+      studentNameCache.delete(studentId);
+
+      // Sync linked user's displayName when renaming a student account
+      const linkedUserId = String(existing['userId'] ?? '').trim();
+      if (typeof updates['fullName'] === 'string' && linkedUserId) {
+        try {
+          const userDoc = (await tablesDB.getRow(
+            databaseId,
+            COLLECTIONS.users,
+            linkedUserId,
+          )) as unknown as Record<string, unknown>;
+          if (String(userDoc['role'] ?? 'user') === 'user') {
+            await tablesDB.updateRow(databaseId, COLLECTIONS.users, linkedUserId, {
+              displayName: updates['fullName'],
+            });
+          }
+        } catch {
+          // Non-fatal if linked user record is missing
+        }
+      }
+
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'student_profile_updated',
+        targetType: 'student_profiles',
+        targetId: studentId,
+        details: {
+          fullName: updates['fullName'],
+          grade: updates['grade'],
+        },
+      });
+
       res.json({ student: mapProfile(updated as unknown as Record<string, unknown>) });
     } catch (error) {
       console.error('Student update error:', error);
@@ -4500,21 +4561,46 @@ app.patch(
 app.patch(
   '/api/admin/settings',
   requireAuth,
-  requireRole('super_admin'),
+  requireRole('super_admin', 'admin'),
   async (req: AuthRequest, res: Response) => {
     try {
       const { tablesDB, databaseId } = getAdminAppwrite();
       const body = req.body ?? {};
+      const current = await getGlobalSettings();
+      const isSuper = req.appUser!.role === 'super_admin';
+      const nextAppName =
+        typeof body.appName === 'string' && body.appName.trim().length > 0
+          ? body.appName.trim().slice(0, 120)
+          : current.appName || DEFAULT_SETTINGS.appName;
+      const nextSchoolName =
+        typeof body.schoolName === 'string' && body.schoolName.trim().length > 0
+          ? body.schoolName.trim().slice(0, 200)
+          : current.schoolName || DEFAULT_SETTINGS.schoolName;
+
       const payload = {
         settingKey: 'global',
-        appName: String(body.appName ?? DEFAULT_SETTINGS.appName).slice(0, 120),
-        schoolName: String(body.schoolName ?? DEFAULT_SETTINGS.schoolName).slice(0, 200),
-        defaultLanguage: body.defaultLanguage === 'ml' ? 'ml' : 'en',
-        monitoringGlobalEnabled: Boolean(body.monitoringGlobalEnabled ?? true),
-        notificationsEnabled: Boolean(body.notificationsEnabled ?? true),
-        maintenanceMode: Boolean(body.maintenanceMode ?? false),
-        dailyScheduleJson: JSON.stringify(body.dailyScheduleJson ?? DEFAULT_SETTINGS.dailyScheduleJson),
-        enabledModulesJson: JSON.stringify(body.enabledModulesJson ?? DEFAULT_SETTINGS.enabledModulesJson),
+        appName: nextAppName,
+        schoolName: nextSchoolName,
+        defaultLanguage: isSuper
+          ? body.defaultLanguage === 'ml'
+            ? 'ml'
+            : 'en'
+          : current.defaultLanguage,
+        monitoringGlobalEnabled: isSuper
+          ? Boolean(body.monitoringGlobalEnabled ?? current.monitoringGlobalEnabled)
+          : current.monitoringGlobalEnabled,
+        notificationsEnabled: isSuper
+          ? Boolean(body.notificationsEnabled ?? current.notificationsEnabled)
+          : current.notificationsEnabled,
+        maintenanceMode: isSuper
+          ? Boolean(body.maintenanceMode ?? current.maintenanceMode)
+          : current.maintenanceMode,
+        dailyScheduleJson: JSON.stringify(
+          isSuper && body.dailyScheduleJson ? body.dailyScheduleJson : current.dailyScheduleJson,
+        ),
+        enabledModulesJson: JSON.stringify(
+          isSuper && body.enabledModulesJson ? body.enabledModulesJson : current.enabledModulesJson,
+        ),
         updatedAt: new Date().toISOString(),
       };
 

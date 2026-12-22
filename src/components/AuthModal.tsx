@@ -13,6 +13,7 @@ interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
   onAuthenticated: () => Promise<void> | void;
+  appName?: string;
   serverAppwriteConfigured?: boolean;
   recoveryParams?: { userId: string; secret: string } | null;
   onClearRecovery?: () => void;
@@ -24,6 +25,7 @@ export function AuthModal({
   isOpen,
   onClose,
   onAuthenticated,
+  appName = "Aaliya's Math Buddy",
   serverAppwriteConfigured = true,
   recoveryParams = null,
   onClearRecovery,
@@ -121,7 +123,7 @@ export function AuthModal({
         <div className="flex items-start justify-between gap-4">
           <div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Aaliya&apos;s Math Buddy · Appwrite Auth
+              {appName} · Appwrite Auth
             </p>
             <h2
               id="auth-modal-title"
@@ -205,7 +207,7 @@ export function AuthModal({
                 autoComplete="name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Aaliya"
+                placeholder="Student name"
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
               />
             </div>
