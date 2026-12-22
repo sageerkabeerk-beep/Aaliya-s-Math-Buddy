@@ -139,21 +139,34 @@ export function resolveVoiceModel(rawId?: string | null): VoiceModelOption {
   return VOICE_MODEL_OPTIONS[0]!;
 }
 
-export function cleanTextForSpeech(input: string, lang: 'en-IN' | 'ml-IN'): string {
+export function getVoiceStyleForLanguage(
+  voice: VoiceModelOption,
+  lang: string,
+  languageLabel?: string,
+): string {
+  const lower = lang.toLowerCase();
+  if (lower.startsWith('en')) return voice.enStyle;
+  if (lower.startsWith('ml')) return voice.mlStyle;
+  const label = languageLabel || lang;
+  const genderWord = voice.gender === 'female' ? 'female' : 'male';
+  return `Speak as a warm, caring, smiling ${genderWord} Grade 5 ${label} school teacher talking naturally to a 10-year-old student in clear, fluent ${label} with gentle conversational pacing — never monotone or robotic.`;
+}
+
+export function cleanTextForSpeech(input: string, lang: string): string {
   let out = input
     .replace(/\*\*/g, '')
     .replace(/__/g, '')
     .replace(/`+/g, '')
     .replace(/#+\s*/g, '')
     .replace(/[•·]/g, ', ')
-    // Avoid doubling punctuation like "!." or "?." when collapsing newlines
-    .replace(/([.!?।])\s*\n+/g, '$1 ')
+    // Avoid doubling punctuation like "!." or "?." or "।." when collapsing newlines
+    .replace(/([.!?।॥؟])\s*\n+/g, '$1 ')
     .replace(/\n+/g, '. ')
     .replace(/:\s+/g, ', ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  if (lang === 'en-IN') {
+  if (lang.toLowerCase().startsWith('en')) {
     out = out
       .replace(/\bCh\.\s*(\d+)/gi, 'Chapter $1')
       .replace(/\bpp\.\s*(\d+)\s*[–-]\s*(\d+)/gi, 'pages $1 to $2')
@@ -183,18 +196,28 @@ export function cleanTextForSpeech(input: string, lang: 'en-IN' | 'ml-IN'): stri
       .replace(/²/g, ' squared ')
       .replace(/³/g, ' cubed ')
       .replace(/–|—/g, ', ');
-  } else {
+  } else if (lang.toLowerCase().startsWith('ml')) {
     out = out
       .replace(/₹\s*(\d)/g, '$1 രൂപ')
       .replace(/×/g, ' ഗുണനം ')
       .replace(/÷/g, ' ഹരണം ')
       .replace(/=/g, ' സമം ');
+  } else if (lang.toLowerCase().startsWith('hi') || lang.toLowerCase().startsWith('mr')) {
+    out = out.replace(/₹\s*(\d)/g, '$1 रुपये');
+  } else if (lang.toLowerCase().startsWith('ta')) {
+    out = out.replace(/₹\s*(\d)/g, '$1 ரூபாய்');
   }
 
   const normalized = out.replace(/\s{2,}/g, ' ').trim();
   if (normalized.length <= 650) return normalized;
   const slice = normalized.slice(0, 650);
-  const lastStop = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('! '), slice.lastIndexOf('? '));
+  const lastStop = Math.max(
+    slice.lastIndexOf('. '),
+    slice.lastIndexOf('! '),
+    slice.lastIndexOf('? '),
+    slice.lastIndexOf('। '),
+    slice.lastIndexOf('॥ '),
+  );
   return (lastStop > 180 ? slice.slice(0, lastStop + 1) : slice).trim();
 }
 
@@ -208,7 +231,7 @@ const ROBOTIC_VOICE_HINT = /\b(espeak|festival|mbrola|microsoft zira|microsoft d
 
 export function pickPreferredBrowserVoice(
   voices: SpeechSynthesisVoice[],
-  lang: 'en-IN' | 'ml-IN',
+  lang: string,
   preferredGender: 'female' | 'male' = 'female',
 ): SpeechSynthesisVoice | undefined {
   if (!voices.length) return undefined;
@@ -222,7 +245,7 @@ export function pickPreferredBrowserVoice(
   const isNaturalQuality = (v: SpeechSynthesisVoice) =>
     /\b(natural|neural|online|enhanced|premium|google)\b/i.test(v.name) && !ROBOTIC_VOICE_HINT.test(v.name);
   const isIndianNamed = (v: SpeechSynthesisVoice) =>
-    /\b(india|indian|neerja|heera|veena|lekha|priya|aditi|raveena|kalpana|swara|aarti|kavya|meera|sobhana|shruti|en-in|ml-in)\b/i.test(
+    /\b(india|indian|neerja|heera|veena|lekha|priya|aditi|raveena|kalpana|swara|aarti|kavya|meera|sobhana|shruti|pallavi|valluvar|madhur|sapna|rehaan|mohan|en-in|ml-in|hi-in|ta-in|kn-in|te-in|bn-in|mr-in|gu-in|pa-in|ur-in)\b/i.test(
       `${v.name} ${v.lang}`,
     );
 

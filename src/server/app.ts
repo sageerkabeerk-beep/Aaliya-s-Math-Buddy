@@ -27,6 +27,8 @@ import {
 import {
   collectSubjects,
   DEFAULT_SUBJECT,
+  getLanguageNameByTtsCode,
+  getSubjectLanguage,
   getSubjectPreset,
   isMathSubject,
   normalizeSubjectName,
@@ -46,7 +48,12 @@ import {
   LOW_THINKING_CONFIG,
   TUTOR_MODEL,
 } from '../lib/gemini.ts';
-import { cleanTextForSpeech, resolveVoiceModel } from '../lib/voice-models.ts';
+import {
+  cleanTextForSpeech,
+  getVoiceStyleForLanguage,
+  resolveVoiceModel,
+  type VoiceModelOption,
+} from '../lib/voice-models.ts';
 
 export const app = express();
 
@@ -321,15 +328,22 @@ app.post(
     const subject = normalizeSubjectName(parsed.data.subject);
     const preset = getSubjectPreset(subject);
     const isMath = isMathSubject(subject);
+    const subjectLang = getSubjectLanguage(subject);
 
     try {
       const ai = getGeminiClient();
+      const draftSysInstruction = subjectLang
+        ? `You are a curriculum designer for Grade 5 at The Oxford School, Trivandrum, Kerala, India. Create accurate, child-friendly chapter material for the ${subject} (${subjectLang.nativeName}) language class. Write summary, learningObjectives, keyDefinitions (term and definitionEn), formulas (grammar/language rules), and workedExamples ENTIRELY in natural, simple ${subject} (${subjectLang.nativeName}) using ${subjectLang.scriptName} script — NOT in English. Keep malayalamSummary and definitionMl concise (for Malayalam class, keep them in Malayalam too).`
+        : `You are a curriculum designer for Grade 5 at The Oxford School, Trivandrum, Kerala, India. Create accurate, child-friendly chapter material for the subject "${subject}". Use clear English, familiar Indian/Kerala context, and include a concise natural Malayalam summary.`;
+      const draftPrompt = subjectLang
+        ? `Create a structured Grade 5 ${subject} (${subjectLang.nativeName}) chapter draft for Chapter ${parsed.data.chapterNumber}: "${parsed.data.title}".${parsed.data.syllabusNotes ? ` Extra notes from teacher: ${parsed.data.syllabusNotes}` : ''} Return JSON with summary, malayalamSummary, learningObjectives (4 items), keyDefinitions (3-4 items with term, definitionEn, definitionMl), formulas (2-4 key grammar/language rules with label, expression, note), and workedExamples (1-2 step-by-step guided examples/activities with title, pageRef, problem, steps, answer) — ALL written in ${subject} (${subjectLang.scriptName} script).`
+        : `Create a structured Grade 5 ${subject} chapter draft for Chapter ${parsed.data.chapterNumber}: "${parsed.data.title}".${parsed.data.syllabusNotes ? ` Extra notes from teacher: ${parsed.data.syllabusNotes}` : ''} Return JSON with summary, malayalamSummary, learningObjectives (4 items), keyDefinitions (3-4 items with term, definitionEn, definitionMl), formulas (2-4 key rules/facts with label, expression, note), and workedExamples (1-2 step-by-step ${isMath ? 'worked problems' : 'guided examples/activities'} with title, pageRef, problem, steps, answer).`;
       const interaction = await ai.interactions.create({
         model: TUTOR_MODEL,
         generation_config: LOW_THINKING_CONFIG,
         store: false,
-        system_instruction: `You are a curriculum designer for Grade 5 at The Oxford School, Trivandrum, Kerala, India. Create accurate, child-friendly chapter material for the subject "${subject}". Use clear English, familiar Indian/Kerala context, and include a concise natural Malayalam summary.`,
-        input: `Create a structured Grade 5 ${subject} chapter draft for Chapter ${parsed.data.chapterNumber}: "${parsed.data.title}".${parsed.data.syllabusNotes ? ` Extra notes from teacher: ${parsed.data.syllabusNotes}` : ''} Return JSON with summary, malayalamSummary, learningObjectives (4 items), keyDefinitions (3-4 items with term, definitionEn, definitionMl), formulas (2-4 key rules/facts with label, expression, note), and workedExamples (1-2 step-by-step ${isMath ? 'worked problems' : 'guided examples/activities'} with title, pageRef, problem, steps, answer).`,
+        system_instruction: draftSysInstruction,
+        input: draftPrompt,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -1387,11 +1401,23 @@ async function prepareTutorContext(params: {
 
   const subjectName = normalizeSubjectName(chapter.subject);
   const isMath = isMathSubject(subjectName);
+  const subjectLang = getSubjectLanguage(subjectName);
   const teacherName = aiConfig.teacherName;
   const qm = params.questionMode;
+  const targetLangDesc = subjectLang
+    ? `${subjectLang.englishName} (${subjectLang.nativeName}, ${subjectLang.scriptName} script)`
+    : 'English';
+
   const startBriefBlock =
     params.isAutoStart && !qm?.active
-      ? `
+      ? subjectLang
+        ? `
+CLASS START BRIEFING (Opening of ${subjectLang.englishName} language class):
+- Greet ${studentName} warmly ENTIRELY in ${targetLangDesc} (start with "${subjectLang.greeting}"). Leave replyMl empty.
+- Give a brief, child-friendly overview in ${targetLangDesc} of what ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) is about: ${chapter.summary}
+- Briefly explain in ${targetLangDesc} what lesson you will teach today (starting at Step ${params.lessonStep}/10, covering: ${chapter.learningObjectives.slice(0, 3).join('; ')}).
+- Keep the spoken greeting + chapter brief + lesson plan warm and crisp (3–4 short ${subjectLang.englishName} sentences in ${subjectLang.scriptName} script) with 3 concise blackboard overview points in ${subjectLang.englishName}, and invite ${studentName} to begin in ${subjectLang.englishName}!`
+        : `
 CLASS START BRIEFING (Opening of class):
 - Greet ${studentName} warmly in clear, friendly English (leave replyMl empty).
 - Give a brief, child-friendly overview of what ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) is about: ${chapter.summary}
@@ -1405,14 +1431,16 @@ CLASS START BRIEFING (Opening of class):
 LESSON MASTERY & PROGRESSION GATE:
 - Current lesson is Step ${params.lessonStep}/10 of ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}".
 - NEVER mark lessonMastery.understood=true or lessonMastery.readyForNextStep=true unless ${studentName} has ACTUALLY proven they understand this step (by answering a check question accurately or explaining the concept in their own words).
-- If ${studentName} only says "yes", "ok", "understood", "next lesson", or clicks Check Understanding (${params.checkUnderstanding ? 'STUDENT REQUESTED NEXT-LESSON CHECK' : 'normal turn'}): ask ONE short, concrete check question about Step ${params.lessonStep} FIRST, and set lessonMastery: { understood: false, readyForNextStep: false, feedbackNote: "Asked understanding check question first" }.
-- If ${studentName} gave a wrong or incomplete answer: gently encourage them, clarify the exact mistake with a simpler Indian example, ask a follow-up check question, and keep lessonMastery.understood=false and lessonMastery.readyForNextStep=false.
-- ONLY when ${studentName} clearly answers correctly or explains the concept accurately: praise them warmly, confirm they have mastered Step ${params.lessonStep}, and set lessonMastery: { understood: true, readyForNextStep: true, feedbackNote: "Verified understanding of Step ${params.lessonStep}" }.`
+- If ${studentName} only says "yes", "ok", "understood", "next lesson", or clicks Check Understanding (${params.checkUnderstanding ? 'STUDENT REQUESTED NEXT-LESSON CHECK' : 'normal turn'}): ask ONE short, concrete check question about Step ${params.lessonStep} FIRST${subjectLang ? ` in ${targetLangDesc}` : ''}, and set lessonMastery: { understood: false, readyForNextStep: false, feedbackNote: "Asked understanding check question first" }.
+- If ${studentName} gave a wrong or incomplete answer: gently encourage them${subjectLang ? ` in ${targetLangDesc}` : ''}, clarify the exact mistake with a simpler example, ask a follow-up check question, and keep lessonMastery.understood=false and lessonMastery.readyForNextStep=false.
+- ONLY when ${studentName} clearly answers correctly or explains the concept accurately: praise them warmly${subjectLang ? ` in ${targetLangDesc}` : ''}, confirm they have mastered Step ${params.lessonStep}, and set lessonMastery: { understood: true, readyForNextStep: true, feedbackNote: "Verified understanding of Step ${params.lessonStep}" }.`
       : '';
 
   const doubtExampleStyle = isMath
     ? 'visual Indian coins/mango grouping, place-value boxes, or small numbers first'
-    : 'a simple everyday Kerala/India example, short story, analogy, or visual comparison';
+    : subjectLang
+      ? `a simple everyday example, word pairing, short sentence, or mini-story in ${targetLangDesc}`
+      : 'a simple everyday Kerala/India example, short story, analogy, or visual comparison';
 
   const doubtBlock = qm?.active
     ? `
@@ -1422,16 +1450,26 @@ QUESTION / DOUBT MODE ACTIVE (Student raised hand mid-lesson):
 - Prior doubts in this session (${qm.attemptCount ?? 1} attempt(s)): ${(qm.previousDoubts ?? []).join(' | ') || 'First question'}
 - Student intent hint: ${qm.intentHint ?? 'doubt'}
 INTELLIGENT DOUBT CLEARING RULES:
-1. Understand children's spoken speech, imperfect grammar, or English/Malayalam mix gently without correcting their grammar.
+1. Understand children's spoken speech, imperfect grammar, or mixed words gently without scolding them.${subjectLang ? ` Reply in natural, encouraging ${targetLangDesc}.` : ''}
 2. Isolate ONLY the exact micro-step or concept the student is confused about (do NOT re-read the whole chapter from start).
 3. If attemptCount > 1 or intentHint is "example", explain using a COMPLETELY DIFFERENT, simpler teaching method (${doubtExampleStyle}).
 4. If intentHint is "homework", guide them step-by-step with a hint rather than giving away the final homework answer directly.
 5. If off-topic (not ${subjectName} or lesson related), kindly smile and redirect back to Chapter ${chapter.chapterNumber}: ${chapter.title} (set offTopicRedirected: true).
-6. If intentHint is "confirm_understood", celebrate warmly and ask if they are ready to resume Step ${qm.pausedStep ?? params.lessonStep} (set suggestedCheck: "ready_to_resume"). Otherwise check gently: "Did that part become clear?" (suggestedCheck: "ask_if_understood").`
+6. If intentHint is "confirm_understood", celebrate warmly and ask if they are ready to resume Step ${qm.pausedStep ?? params.lessonStep} (set suggestedCheck: "ready_to_resume"). Otherwise check gently whether that part became clear (suggestedCheck: "ask_if_understood").`
     : '';
 
-  const malayalamLine =
-    params.isAutoStart && !params.requestMalayalam
+  const immersionBlock = subjectLang
+    ? `
+FULL LANGUAGE IMMERSION (CRITICAL — HIGHEST PRIORITY):
+- This is a ${subjectLang.englishName} (${subjectLang.nativeName}) language class.
+- Conduct the ENTIRE lesson strictly in ${targetLangDesc}: greeting, explanations, examples, blackboardSteps, followUpQuestion, feedback, praise, and doubt clearing MUST ALL be written in natural, child-friendly Grade 5 ${subjectLang.englishName} (${subjectLang.scriptName} script).
+- Do NOT write sentences in English! Only include a single short English word in brackets if the student explicitly asks for an English meaning or translation.
+- Leave replyMl completely empty ("") because the main reply (replyEn) is already written in ${subjectLang.englishName}.`
+    : '';
+
+  const malayalamLine = subjectLang
+    ? `Leave replyMl completely empty ("") — teach the whole lesson directly in ${subjectLang.englishName}.`
+    : params.isAutoStart && !params.requestMalayalam
       ? 'Leave replyMl completely empty because class starts in English.'
       : aiConfig.malayalamAssistEnabled
         ? params.requestMalayalam
@@ -1439,15 +1477,17 @@ INTELLIGENT DOUBT CLEARING RULES:
           : 'Leave replyMl empty unless student seems confused.'
         : 'Leave replyMl empty.';
 
-  const teachingExampleHint = isMath
-    ? 'Teach simply step-by-step using Indian examples (₹).'
-    : `Teach ${subjectName} clearly step-by-step using familiar Indian and Kerala daily-life examples.`;
+  const teachingExampleHint = subjectLang
+    ? `Teach ${subjectLang.englishName} (${subjectLang.nativeName}) clearly step-by-step using simple words, short sentences, and familiar Indian daily-life examples — ALL in ${subjectLang.scriptName} script.`
+    : isMath
+      ? 'Teach simply step-by-step using Indian examples (₹).'
+      : `Teach ${subjectName} clearly step-by-step using familiar Indian and Kerala daily-life examples.`;
 
   const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 ${subjectName} teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
 Subject: ${subjectName}. Textbook: ${chapter.textbookTitle || getSubjectPreset(subjectName).defaultTextbook}. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
 Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
-${teachingExampleHint} Keep replies warm and crisp (${params.isAutoStart ? '2–3 short English sentences + 3 crisp blackboard points' : '1–2 short, clear sentences + 2–3 short blackboard steps'}) so voice plays fast.
-Malayalam: ${malayalamLine}${startBriefBlock}${masteryBlock}${doubtBlock}`;
+${teachingExampleHint} Keep replies warm and crisp (${params.isAutoStart ? `2–3 short ${targetLangDesc} sentences + 3 crisp blackboard points` : '1–2 short, clear sentences + 2–3 short blackboard steps'}) so voice plays fast.
+Language rule: ${malayalamLine}${immersionBlock}${startBriefBlock}${masteryBlock}${doubtBlock}`;
 
   const transcript = [...historyRes.rows]
     .reverse()
@@ -1461,7 +1501,7 @@ Malayalam: ${malayalamLine}${startBriefBlock}${masteryBlock}${doubtBlock}`;
     ? `Recent:\n${transcript}\n\n${studentName}: ${params.message}`
     : `${studentName}: ${params.message}`;
 
-  return { chapter, aiConfig, studentName, teacherName, systemInstruction, input };
+  return { chapter, aiConfig, studentName, teacherName, subjectLang, systemInstruction, input };
 }
 
 async function persistTutorTurn(params: {
@@ -1607,9 +1647,13 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
       ? `{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"encouraging","followUpQuestion":"","doubtMeta":{"confusedConcept":"short concept name","teachingMethodUsed":"visual_example","offTopicRedirected":false,"suggestedCheck":"ask_if_understood"}}`
       : `{"blackboardSteps":["step 1","step 2"],"replyMl":"","expression":"explaining","followUpQuestion":"","lessonMastery":{"understood":false,"readyForNextStep":false,"feedbackNote":""}}`;
 
+    const replyLanguageLine = ctx.subjectLang
+      ? `First write your natural, friendly ${ctx.subjectLang.englishName} (${ctx.subjectLang.nativeName}) teaching reply directly in ${ctx.subjectLang.scriptName} script (do NOT wrap it in JSON and do NOT write in English). Put blackboardSteps and followUpQuestion in ${ctx.subjectLang.englishName} (${ctx.subjectLang.scriptName} script) too, and leave replyMl empty ("").`
+      : `First write your natural, friendly English teaching reply directly (do NOT wrap it in JSON).`;
+
     const streamSystem = `${ctx.systemInstruction}
 Output format:
-First write your natural, friendly English teaching reply directly (do NOT wrap it in JSON).
+${replyLanguageLine}
 Then, on a new line at the very end, output ${META_MARKER} followed immediately by compact JSON:
 ${metaShapeHint}
 Allowed expression values: welcoming, explaining, pointing, encouraging, celebrating.`;
@@ -1714,12 +1758,16 @@ Allowed expression values: welcoming, explaining, pointing, encouraging, celebra
         : undefined;
 
     const replyData = {
-      replyEn: replyEn || `Great question, ${ctx.studentName}! Let's look at it step by step.`,
-      replyMl: meta.replyMl ?? '',
+      replyEn:
+        replyEn ||
+        (ctx.subjectLang
+          ? ctx.subjectLang.fallbackReply(ctx.studentName)
+          : `Great question, ${ctx.studentName}! Let's look at it step by step.`),
+      replyMl: ctx.subjectLang ? '' : meta.replyMl ?? '',
       blackboardSteps:
         Array.isArray(meta.blackboardSteps) && meta.blackboardSteps.length > 0
           ? meta.blackboardSteps
-          : [`Ch. ${ctx.chapter.chapterNumber}: ${ctx.chapter.title}`, 'Work step by step!'],
+          : [`${ctx.chapter.chapterNumber}: ${ctx.chapter.title}`],
       visualHint: '',
       followUpQuestion: meta.followUpQuestion ?? '',
       expression: meta.expression || 'pointing',
@@ -1795,7 +1843,9 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
     }
 
     const ai = getGeminiClient();
-    const promptText = `${ctx.input}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`;
+    const promptText = ctx.subjectLang
+      ? `${ctx.input}\n(Remember: respond ENTIRELY in ${ctx.subjectLang.englishName} (${ctx.subjectLang.scriptName} script), including blackboardSteps and followUpQuestion. Leave replyMl empty.)`
+      : `${ctx.input}\n(Malayalam button: ${requestMalayalam ? 'yes' : 'no'})`;
     const chatInput =
       imageBase64 && imageMimeType
         ? [
@@ -1870,13 +1920,18 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
         feedbackNote?: string;
       };
     }>(rawText, {
-      replyEn: rawText || `Great question, ${ctx.studentName}! Let's work through it on the blackboard.`,
+      replyEn:
+        rawText ||
+        (ctx.subjectLang
+          ? ctx.subjectLang.fallbackReply(ctx.studentName)
+          : `Great question, ${ctx.studentName}! Let's work through it on the blackboard.`),
       replyMl: '',
-      blackboardSteps: [`Ch. ${ctx.chapter.chapterNumber}: ${ctx.chapter.title}`, 'Read carefully step by step.'],
-      visualHint: 'Check the interactive model next to the blackboard.',
-      followUpQuestion: 'What step would you like to try first?',
+      blackboardSteps: [`${ctx.chapter.chapterNumber}: ${ctx.chapter.title}`],
+      visualHint: '',
+      followUpQuestion: '',
       expression: 'explaining',
     });
+    if (ctx.subjectLang) replyData.replyMl = '';
 
     const normalizedDoubtMeta = questionMode?.active
       ? {
@@ -1971,10 +2026,63 @@ function pcm24kToWavBase64(pcm: Buffer): string {
   return wav.toString('base64');
 }
 
+const liveVoiceCache = new Map<string, { voiceId: string | null; expiresAt: number }>();
+
+async function resolveLiveVoiceNameForLanguage(
+  language: string,
+  voice: VoiceModelOption,
+): Promise<string | undefined> {
+  const lower = language.toLowerCase();
+  if (lower.startsWith('en')) return voice.liveVoiceEn;
+  if (lower.startsWith('ml')) return voice.liveVoiceMl;
+
+  const cacheKey = `${lower}|${voice.gender}`;
+  const cached = liveVoiceCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.voiceId ?? undefined;
+  }
+
+  try {
+    const liveAi = getGeminiLiveClient();
+    const listWithTimeout = (filter: Record<string, unknown>) =>
+      Promise.race([
+        liveAi.voices.list(filter as Parameters<typeof liveAi.voices.list>[0]),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('voices.list timeout')), 2500),
+        ),
+      ]);
+
+    const res = await listWithTimeout({
+      type: ['prebuilt'],
+      language_code: [language],
+      gender: [voice.gender],
+      page_size: 15,
+    });
+    let chosen = (res.voices ?? [])[0]?.id;
+    if (!chosen) {
+      const anyGender = await listWithTimeout({
+        type: ['prebuilt'],
+        language_code: [language],
+        page_size: 15,
+      });
+      chosen = (anyGender.voices ?? [])[0]?.id;
+    }
+    liveVoiceCache.set(cacheKey, {
+      voiceId: chosen ?? null,
+      expiresAt: Date.now() + (chosen ? 12 * 60 * 60_000 : 10 * 60_000),
+    });
+    return chosen;
+  } catch (err) {
+    console.warn(`Live voice lookup skipped for ${language}:`, err instanceof Error ? err.message : err);
+    liveVoiceCache.set(cacheKey, { voiceId: null, expiresAt: Date.now() + 2 * 60_000 });
+    return undefined;
+  }
+}
+
 async function streamGeminiLiveSpeech(params: {
   spokenText: string;
   voiceName: string;
-  language: 'en-IN' | 'ml-IN';
+  language: string;
   gender: 'female' | 'male';
   isAborted: () => boolean;
   onFirstAudio: () => void;
@@ -1984,10 +2092,12 @@ async function streamGeminiLiveSpeech(params: {
   const pcmChunks: Buffer[] = [];
   let sentStart = false;
   let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
-  const sysPrompt =
-    params.language === 'ml-IN'
-      ? `You are a pure Malayalam text-to-speech reader in a warm Kerala ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word, starting immediately. Never add greetings, extra words, or commentary.`
-      : `You are a pure text-to-speech reader in a warm, natural Indian English ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word, starting immediately. Never reply, greet, or add extra words.`;
+  const langLabel = getLanguageNameByTtsCode(params.language);
+  const sysPrompt = params.language.toLowerCase().startsWith('ml')
+    ? `You are a pure Malayalam text-to-speech reader in a warm Kerala ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word, starting immediately. Never add greetings, extra words, or commentary.`
+    : params.language.toLowerCase().startsWith('en')
+      ? `You are a pure text-to-speech reader in a warm, natural Indian English ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word, starting immediately. Never reply, greet, or add extra words.`
+      : `You are a pure ${langLabel} text-to-speech reader in a warm, natural ${params.gender} Grade 5 school teacher voice. Speak ONLY the exact text provided by the user word-for-word in natural ${langLabel}, starting immediately. Never reply, translate, greet, or add extra words.`;
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -2071,8 +2181,13 @@ async function streamGeminiLiveSpeech(params: {
 
 const ttsSchema = z.object({
   text: z.string().trim().min(1).max(1600),
-  language: z.enum(['en-IN', 'ml-IN']).default('en-IN'),
+  language: z
+    .string()
+    .trim()
+    .regex(/^[a-z]{2,3}(-[A-Za-z]{2})?$/)
+    .default('en-IN'),
   voiceId: z.string().trim().max(40).optional(),
+  subjectLanguageClass: z.boolean().optional(),
 });
 
 // Low-latency progressive streaming TTS (Gemini Live native Indian voices · 24kHz mono 16-bit LE PCM)
@@ -2096,7 +2211,11 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
     const voice = resolveVoiceModel(parsed.data.voiceId || aiConfig.voiceName);
     const language = parsed.data.language;
 
-    if (language === 'ml-IN' && !aiConfig.malayalamAssistEnabled) {
+    if (
+      language.toLowerCase() === 'ml-in' &&
+      !aiConfig.malayalamAssistEnabled &&
+      !parsed.data.subjectLanguageClass
+    ) {
       res.status(403).json({ error: 'Malayalam voiceover is currently turned off by the admin.' });
       return;
     }
@@ -2150,8 +2269,8 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
     let hitRateLimit = false;
     let streamedAnyAudio = false;
 
-    // 1. Primary path: Gemini 4 Live native Indian voices (en-in-* / ml-in-*)
-    const liveVoiceName = language === 'ml-IN' ? voice.liveVoiceMl : voice.liveVoiceEn;
+    // 1. Primary path: Gemini 4 Live native voices (dynamic lookup for Hindi/Tamil/etc.)
+    const liveVoiceName = await resolveLiveVoiceNameForLanguage(language, voice);
     const liveBlocked = (ttsModelCooldownUntil.get('gemini-4-live') ?? 0) > now;
     if (liveVoiceName && !liveBlocked && !clientClosed) {
       try {
@@ -2214,7 +2333,7 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
     // 2. Secondary fallback: Gemini 3.8 TTS (strict 3.5s budget so 429 retries never stall 32s)
     if (voice.geminiModel && voice.geminiVoice && !clientClosed) {
       const audioAi = getGeminiAudioClient();
-      const style = language === 'ml-IN' ? voice.mlStyle : voice.enStyle;
+      const style = getVoiceStyleForLanguage(voice, language, getLanguageNameByTtsCode(language));
       const candidateModels = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
 
       for (const modelName of candidateModels) {
@@ -2355,7 +2474,11 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
     const voice = resolveVoiceModel(parsed.data.voiceId || aiConfig.voiceName);
     const language = parsed.data.language;
 
-    if (language === 'ml-IN' && !aiConfig.malayalamAssistEnabled) {
+    if (
+      language.toLowerCase() === 'ml-in' &&
+      !aiConfig.malayalamAssistEnabled &&
+      !parsed.data.subjectLanguageClass
+    ) {
       res.status(403).json({ error: 'Malayalam voiceover is currently turned off by the admin.' });
       return;
     }
@@ -2391,8 +2514,8 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
     let hitRateLimit = false;
     let lastError: unknown = null;
 
-    // 1. Primary path: Gemini 4 Live native Indian voices -> WAV
-    const liveVoiceName = language === 'ml-IN' ? voice.liveVoiceMl : voice.liveVoiceEn;
+    // 1. Primary path: Gemini 4 Live native voices -> WAV
+    const liveVoiceName = await resolveLiveVoiceNameForLanguage(language, voice);
     const liveBlocked = (ttsModelCooldownUntil.get('gemini-4-live') ?? 0) > Date.now();
     if (liveVoiceName && !liveBlocked) {
       try {
@@ -2436,7 +2559,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
     // 2. Fallback: Gemini 3.8 TTS with strict 3.5s budget
     if (voice.geminiModel && voice.geminiVoice) {
       const audioAi = getGeminiAudioClient();
-      const style = language === 'ml-IN' ? voice.mlStyle : voice.enStyle;
+      const style = getVoiceStyleForLanguage(voice, language, getLanguageNameByTtsCode(language));
       const candidateModels = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
 
       for (const modelName of candidateModels) {
@@ -2612,15 +2735,20 @@ app.post('/api/questions/generate', requireAuth, async (req: AuthRequest, res: R
     const resolvedChapterId = chapter.id;
     const subjectName = normalizeSubjectName(chapter.subject);
     const isMath = isMathSubject(subjectName);
+    const subjectLang = getSubjectLanguage(subjectName);
     const diffLabel = difficulty === 1 ? 'Easy' : difficulty === 2 ? 'Intermediate' : 'Advanced Challenge';
 
     const ai = getGeminiClient();
     const interaction = await ai.interactions.create({
       model: TUTOR_MODEL,
-      system_instruction: isMath
-        ? 'Generate accurate Grade 5 math multiple-choice questions using Indian daily-life contexts (INR ₹, kg, km, L). Verify every calculation carefully.'
-        : `Generate accurate Grade 5 ${subjectName} multiple-choice questions aligned with Indian school curriculum (Kerala context where helpful). Verify every fact and answer carefully.`,
-      input: `Generate exactly ${count} multiple-choice Grade 5 ${subjectName} questions for Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) at difficulty ${diffLabel}. Topic summary: ${chapter.summary}`,
+      system_instruction: subjectLang
+        ? `Generate accurate Grade 5 ${subjectName} (${subjectLang.nativeName}) multiple-choice questions ENTIRELY in natural, child-friendly ${subjectLang.englishName} (${subjectLang.scriptName} script) — prompt, options, correctAnswer, hint, and explanationEn must ALL be in ${subjectLang.englishName}. Verify every answer carefully.`
+        : isMath
+          ? 'Generate accurate Grade 5 math multiple-choice questions using Indian daily-life contexts (INR ₹, kg, km, L). Verify every calculation carefully.'
+          : `Generate accurate Grade 5 ${subjectName} multiple-choice questions aligned with Indian school curriculum (Kerala context where helpful). Verify every fact and answer carefully.`,
+      input: subjectLang
+        ? `Generate exactly ${count} multiple-choice Grade 5 ${subjectName} (${subjectLang.nativeName}) questions in ${subjectLang.scriptName} script for Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) at difficulty ${diffLabel}. Topic summary: ${chapter.summary}`
+        : `Generate exactly ${count} multiple-choice Grade 5 ${subjectName} questions for Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) at difficulty ${diffLabel}. Topic summary: ${chapter.summary}`,
       generation_config: LOW_THINKING_CONFIG,
       store: false,
       response_format: {

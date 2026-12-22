@@ -34,7 +34,7 @@ import {
   saveLessonRecoverySnapshot,
   type DesktopPreferences,
 } from '../lib/desktop-bridge.ts';
-import { collectSubjects } from '../lib/subjects.ts';
+import { collectSubjects, getSubjectLanguage } from '../lib/subjects.ts';
 import {
   cleanTextForSpeech,
   pickPreferredBrowserVoice,
@@ -107,6 +107,11 @@ export function ClassroomView({
   const teacherName = aiConfig?.teacherName ?? 'Meera Teacher';
   const avatarStyle = aiConfig?.avatarStyle ?? 'classic_teal';
   const malayalamAllowed = aiConfig?.malayalamAssistEnabled ?? true;
+  const subjectLang = getSubjectLanguage(activeChapter.subject);
+  const isLanguageImmersion = Boolean(subjectLang);
+  const lessonTtsLang = subjectLang?.ttsCode ?? 'en-IN';
+  const lessonSpeechRecLang = subjectLang?.speechRecCode ?? 'en-IN';
+  const activeQuickCommands = subjectLang ? subjectLang.quickCommands : QUICK_COMMANDS;
 
   const chProgress = progress.find((p) => p.chapterId === activeChapter.id);
   const [activeStep, setActiveStep] = useState<number>(chProgress?.currentStep || 1);
@@ -217,7 +222,7 @@ export function ClassroomView({
   const stickToBottomRef = useRef<boolean>(true);
   const clientTtsCacheRef = useRef<Map<string, string>>(new Map());
   const clientPcmCacheRef = useRef<Map<string, { pcmBase64: string; sampleRate: number }>>(new Map());
-  const pendingSpeakRef = useRef<{ text: string; lang: 'en-IN' | 'ml-IN'; ml?: string } | null>(null);
+  const pendingSpeakRef = useRef<{ text: string; lang: string; ml?: string } | null>(null);
   const voiceEnabledRef = useRef<boolean>(voiceEnabled);
   voiceEnabledRef.current = voiceEnabled;
   const selectedVoiceIdRef = useRef<string>(selectedVoiceId);
@@ -538,7 +543,9 @@ export function ClassroomView({
 
     const chapterOverview = activeChapter.summary;
     const lessonGoals = activeChapter.learningObjectives.slice(0, 3).join('; ');
-    const openingPrompt = `Greet ${studentName} warmly in English, briefly explain what ${activeChapter.subject} Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}) is about (${chapterOverview}), brief ${studentName} on the lesson you are going to take today (${lessonGoals || 'Step 1: Introduction and core concept'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question to begin!`;
+    const openingPrompt = subjectLang
+      ? `Greet ${studentName} warmly ENTIRELY in ${subjectLang.englishName} (${subjectLang.nativeName}, ${subjectLang.scriptName} script), starting with "${subjectLang.greeting}". Briefly explain in ${subjectLang.englishName} what ${activeChapter.subject} Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}) is about (${chapterOverview}), brief ${studentName} on today's lesson (${lessonGoals || 'Step 1'}), write 3 crisp overview points on the blackboard in ${subjectLang.englishName}, and ask one friendly warm-up question in ${subjectLang.englishName}. Do NOT speak English.`
+      : `Greet ${studentName} warmly in English, briefly explain what ${activeChapter.subject} Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}) is about (${chapterOverview}), brief ${studentName} on the lesson you are going to take today (${lessonGoals || 'Step 1: Introduction and core concept'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question to begin!`;
     await streamTutorTurn({
       chapter: activeChapter,
       message: openingPrompt,
@@ -573,13 +580,17 @@ export function ClassroomView({
       requestAnimationFrame(() => scrollChatToBottom(true));
       if (voiceEnabledRef.current) {
         const chapterBrief = activeChapter.summary ? ` ${activeChapter.summary}` : '';
-        const welcomeBack = `Hello ${studentName}! Welcome back to Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}.${chapterBrief} Today we are continuing Step ${savedStep}, ${stepLabel}.`;
-        void speakText(welcomeBack, 'en-IN', undefined);
+        const welcomeBack = subjectLang
+          ? subjectLang.welcomeBack(studentName, activeChapter.chapterNumber, activeChapter.title, savedStep, stepLabel)
+          : `Hello ${studentName}! Welcome back to Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}.${chapterBrief} Today we are continuing Step ${savedStep}, ${stepLabel}.`;
+        void speakText(welcomeBack, lessonTtsLang, undefined);
       }
       return;
     }
 
-    const continuePrompt = `Greet ${studentName} warmly in English, briefly remind them what ${activeChapter.subject} Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" is about (${activeChapter.summary}), brief them on today's lesson at Step ${savedStep} of 10 (${stepLabel}), and start teaching with a simple Indian example and one question!`;
+    const continuePrompt = subjectLang
+      ? `Greet ${studentName} warmly ENTIRELY in ${subjectLang.englishName} (${subjectLang.nativeName}, ${subjectLang.scriptName} script), briefly remind them what ${activeChapter.subject} Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" is about (${activeChapter.summary}), brief them on today's lesson at Step ${savedStep} of 10 (${stepLabel}), and start teaching in ${subjectLang.englishName} with a simple example and one question! Do NOT speak English.`
+      : `Greet ${studentName} warmly in English, briefly remind them what ${activeChapter.subject} Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" is about (${activeChapter.summary}), brief them on today's lesson at Step ${savedStep} of 10 (${stepLabel}), and start teaching with a simple Indian example and one question!`;
     await streamTutorTurn({
       chapter: activeChapter,
       message: continuePrompt,
@@ -632,7 +643,7 @@ export function ClassroomView({
 
   const speakWithBrowserFallback = async (
     text: string,
-    lang: 'en-IN' | 'ml-IN',
+    lang: string,
     token: number,
   ): Promise<void> => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window) || speakTokenRef.current !== token) {
@@ -696,7 +707,7 @@ export function ClassroomView({
         await new Promise<void>((resolve) => {
           const utter = new SpeechSynthesisUtterance(chunk);
           utter.lang = preferred?.lang || lang;
-          utter.rate = lang === 'ml-IN' ? 0.92 : voiceModel.rateHint;
+          utter.rate = lang.toLowerCase().startsWith('en') ? voiceModel.rateHint : 0.92;
           utter.pitch = voiceModel.gender === 'female' ? 1.01 : 0.98;
           if (preferred) utter.voice = preferred;
 
@@ -750,7 +761,7 @@ export function ClassroomView({
   const playWavWithLipSync = async (
     base64: string,
     token: number,
-    metaForRetry: { text: string; lang: 'en-IN' | 'ml-IN'; ml?: string },
+    metaForRetry: { text: string; lang: string; ml?: string },
   ): Promise<void> => {
     const AudioContextCtor =
       window.AudioContext ||
@@ -886,7 +897,7 @@ export function ClassroomView({
     pcmBase64: string,
     sampleRate: number,
     token: number,
-    metaForRetry: { text: string; lang: 'en-IN' | 'ml-IN'; ml?: string },
+    metaForRetry: { text: string; lang: string; ml?: string },
   ): Promise<boolean> => {
     const AudioContextCtor =
       window.AudioContext ||
@@ -976,7 +987,7 @@ export function ClassroomView({
   // Progressive low-latency SSE raw PCM streaming player with jitter buffer & chunk coalescing
   const streamGeminiPcm = async (
     cleaned: string,
-    lang: 'en-IN' | 'ml-IN',
+    lang: string,
     modelId: string,
     cacheKey: string,
     token: number,
@@ -1004,6 +1015,7 @@ export function ClassroomView({
         text: cleaned,
         language: lang,
         voiceId: modelId,
+        subjectLanguageClass: isLanguageImmersion,
       }),
     });
 
@@ -1282,7 +1294,7 @@ export function ClassroomView({
 
   const speakOnce = async (
     text: string,
-    lang: 'en-IN' | 'ml-IN',
+    lang: string,
     token: number,
     optionalMl?: string,
   ): Promise<void> => {
@@ -1357,6 +1369,7 @@ export function ClassroomView({
             text: cleaned,
             language: lang,
             voiceId: model.id,
+            subjectLanguageClass: isLanguageImmersion,
           }),
         });
         window.clearTimeout(timeoutId);
@@ -1404,7 +1417,7 @@ export function ClassroomView({
 
   const speakText = async (
     text: string,
-    lang: 'en-IN' | 'ml-IN' = 'en-IN',
+    lang: string = lessonTtsLang,
     optionalMalayalamText?: string,
     bypassMute = false,
   ) => {
@@ -1416,7 +1429,8 @@ export function ClassroomView({
     await speakOnce(text, lang, token, optionalMalayalamText);
 
     if (
-      lang === 'en-IN' &&
+      lang.toLowerCase().startsWith('en') &&
+      !isLanguageImmersion &&
       malayalamAllowed &&
       malayalamVoiceover &&
       optionalMalayalamText?.trim() &&
@@ -1430,13 +1444,17 @@ export function ClassroomView({
     primeAudio();
     setAudioBlocked(false);
     pendingSpeakRef.current = null;
+    if (subjectLang) {
+      void speakText(subjectLang.sampleVoice(studentName, teacherName), lessonTtsLang, undefined, true);
+      return;
+    }
     const sample =
       malayalamVoiceover && malayalamAllowed
-        ? `Hello ${studentName}! I am ${teacherName}. Let's enjoy learning maths together step by step.`
-        : `Hello ${studentName}! I am ${teacherName}, your maths teacher. Let's solve today's lesson together step by step.`;
+        ? `Hello ${studentName}! I am ${teacherName}. Let's enjoy learning ${activeChapter.subject} together step by step.`
+        : `Hello ${studentName}! I am ${teacherName}, your ${activeChapter.subject} teacher. Let's learn today's lesson together step by step.`;
     const mlSample =
       malayalamVoiceover && malayalamAllowed
-        ? `നമസ്കാരം ${studentName}! നമുക്ക് കണക്ക് വളരെ എളുപ്പത്തിൽ ഒരുമിച്ച് പഠിക്കാം.`
+        ? `നമസ്കാരം ${studentName}! നമുക്ക് ഇത് വളരെ എളുപ്പത്തിൽ ഒരുമിച്ച് പഠിക്കാം.`
         : undefined;
     void speakText(sample, 'en-IN', mlSample, true);
   };
@@ -1711,7 +1729,7 @@ export function ClassroomView({
         questionRecRef.current = null;
       }
       const rec = new SpeechRec();
-      rec.lang = showMalayalam ? 'ml-IN' : 'en-IN';
+      rec.lang = subjectLang ? lessonSpeechRecLang : showMalayalam ? 'ml-IN' : 'en-IN';
       rec.interimResults = true;
       rec.continuous = false;
 
@@ -1787,9 +1805,11 @@ export function ClassroomView({
     doubtLoggedRef.current = false;
     setExpression('encouraging');
 
-    const ackLine = `Yes, ${studentName}! I am listening. What would you like to ask?`;
+    const ackLine = subjectLang
+      ? subjectLang.raiseHandAck(studentName)
+      : `Yes, ${studentName}! I am listening. What would you like to ask?`;
     if (voiceEnabledRef.current) {
-      await speakText(ackLine, 'en-IN', undefined, true);
+      await speakText(ackLine, lessonTtsLang, undefined, true);
     }
     if (questionModeActiveRef.current) {
       await startQuestionListening();
@@ -1886,7 +1906,7 @@ export function ClassroomView({
       pausedLesson?.currentExplanation ||
       `We are learning Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}.`;
     setQuestionStatus('answering');
-    void speakText(toRepeat, 'en-IN', undefined, true).then(() => {
+    void speakText(toRepeat, lessonTtsLang, undefined, true).then(() => {
       if (questionModeActiveRef.current) setQuestionStatus('completed');
     });
   };
@@ -1897,7 +1917,11 @@ export function ClassroomView({
     logDoubtResolution(true);
     setQuestionStatus('ready_to_resume');
     if (voiceEnabledRef.current) {
-      void speakText('Are you ready to continue our lesson?', 'en-IN', undefined);
+      void speakText(
+        subjectLang ? subjectLang.readyToResume : 'Are you ready to continue our lesson?',
+        lessonTtsLang,
+        undefined,
+      );
     }
   };
 
@@ -1919,10 +1943,17 @@ export function ClassroomView({
         setBlackboardLines(snapshot.blackboardLines);
       }
       if (voiceEnabledRef.current) {
-        const resumeLine = snapshot.remainingSpeechText
-          ? `Great! Let's continue right from where we paused. ${snapshot.remainingSpeechText}`
-          : `Welcome back, ${studentName}! Continuing Step ${snapshot.lessonStep}: ${snapshot.unfinishedQuestion || snapshot.topic}.`;
-        void speakText(resumeLine, 'en-IN', undefined, true);
+        const resumeLine = subjectLang
+          ? subjectLang.resumeLine(
+              studentName,
+              snapshot.lessonStep,
+              snapshot.unfinishedQuestion || snapshot.topic,
+              snapshot.remainingSpeechText || '',
+            )
+          : snapshot.remainingSpeechText
+            ? `Great! Let's continue right from where we paused. ${snapshot.remainingSpeechText}`
+            : `Welcome back, ${studentName}! Continuing Step ${snapshot.lessonStep}: ${snapshot.unfinishedQuestion || snapshot.topic}.`;
+        void speakText(resumeLine, lessonTtsLang, undefined, true);
       }
     }
   };
@@ -2105,8 +2136,11 @@ export function ClassroomView({
       ...(chapter.workedExamples[0]?.steps.slice(0, 3) ?? chapter.learningObjectives.slice(0, 2)),
     ]);
 
+    const restartLang = getSubjectLanguage(chapter.subject);
     const lessonGoals = chapter.learningObjectives.slice(0, 3).join('; ');
-    const openingPrompt = `Greet ${studentName} warmly in English to re-study ${chapter.subject} Chapter ${chapter.chapterNumber}: "${chapter.title}" (Pages ${chapter.startPage}–${chapter.endPage}), briefly introduce what this chapter covers (${chapter.summary}), brief ${studentName} on today's Step 1 lesson (${lessonGoals || 'core concepts and Indian examples'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question!`;
+    const openingPrompt = restartLang
+      ? `Greet ${studentName} warmly ENTIRELY in ${restartLang.englishName} (${restartLang.nativeName}, ${restartLang.scriptName} script) to re-study ${chapter.subject} Chapter ${chapter.chapterNumber}: "${chapter.title}" (Pages ${chapter.startPage}–${chapter.endPage}). Briefly introduce what this chapter covers (${chapter.summary}), brief ${studentName} on today's Step 1 lesson (${lessonGoals || 'core concepts'}), write 3 crisp overview points on the blackboard in ${restartLang.englishName}, and ask one friendly warm-up question in ${restartLang.englishName}. Do NOT speak English.`
+      : `Greet ${studentName} warmly in English to re-study ${chapter.subject} Chapter ${chapter.chapterNumber}: "${chapter.title}" (Pages ${chapter.startPage}–${chapter.endPage}), briefly introduce what this chapter covers (${chapter.summary}), brief ${studentName} on today's Step 1 lesson (${lessonGoals || 'core concepts and Indian examples'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question!`;
     await streamTutorTurn({
       chapter,
       message: openingPrompt,
@@ -2228,7 +2262,8 @@ export function ClassroomView({
       if (Array.isArray(data.blackboardSteps) && data.blackboardSteps.length > 0) {
         setBlackboardLines(data.blackboardSteps);
       }
-      if (data.replyMl) setShowMalayalam(true);
+      const targetChapterLang = getSubjectLanguage(chapter.subject);
+      if (data.replyMl && !targetChapterLang) setShowMalayalam(true);
       setExpression((data.expression as TeacherExpression) || 'pointing');
       if (!isAutoStart && data.lessonMastery?.understood && data.lessonMastery?.readyForNextStep) {
         setVerifiedSteps((prev) => (prev.includes(lessonStep) ? prev : [...prev, lessonStep]));
@@ -2249,7 +2284,11 @@ export function ClassroomView({
       }
       if (fullReply && voiceEnabledRef.current) {
         onSpeechStart?.();
-        void speakText(fullReply, 'en-IN', data.replyMl).finally(() => {
+        void speakText(
+          fullReply,
+          targetChapterLang ? targetChapterLang.ttsCode : 'en-IN',
+          targetChapterLang ? undefined : data.replyMl,
+        ).finally(() => {
           onSpeechEnd?.();
         });
       }
@@ -2345,11 +2384,22 @@ export function ClassroomView({
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') return null;
       if (isAutoStart) {
-        // Friendly English greeting + chapter brief + lesson overview when offline
-        const lessonBrief = chapter.learningObjectives[0]
-          ? `In today's lesson, we will start with ${chapter.learningObjectives[0].toLowerCase()}.`
-          : `Today we will explore Step ${lessonStep} together step by step.`;
-        const fallbackIntro = `Hello ${studentName}! Welcome to our ${chapter.subject || 'Mathematics'} class on Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.summary} ${lessonBrief} Are you ready to begin?`;
+        const chLang = getSubjectLanguage(chapter.subject);
+        const fallbackIntro = chLang
+          ? chLang.fallbackIntro(
+              studentName,
+              chapter.chapterNumber,
+              chapter.title,
+              chapter.startPage,
+              chapter.endPage,
+              chapter.summary,
+            )
+          : (() => {
+              const lessonBrief = chapter.learningObjectives[0]
+                ? `In today's lesson, we will start with ${chapter.learningObjectives[0].toLowerCase()}.`
+                : `Today we will explore Step ${lessonStep} together step by step.`;
+              return `Hello ${studentName}! Welcome to our ${chapter.subject || 'Mathematics'} class on Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.summary} ${lessonBrief} Are you ready to begin?`;
+            })();
         applyFinalReply({
           replyEn: fallbackIntro,
           replyMl: '',
@@ -2399,7 +2449,13 @@ export function ClassroomView({
   const handleSend = async (customText?: string, forceMalayalam = false) => {
     const raw = (customText ?? input).trim();
     const photo = attachedPhoto;
-    const text = raw || (photo ? 'Please help me read and solve the maths problem in this photo step by step.' : '');
+    const text =
+      raw ||
+      (photo
+        ? subjectLang
+          ? `Please read and explain the ${activeChapter.subject} page in this photo step by step ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script).`
+          : 'Please help me read and solve the maths problem in this photo step by step.'
+        : '');
     if (!text || loadingChat) return;
     setInput('');
     setAttachedPhoto(null);
@@ -2423,7 +2479,9 @@ export function ClassroomView({
     primeAudio();
     await streamTutorTurn({
       chapter: activeChapter,
-      message: `Teacher, I think I understood Step ${activeStep} (${stepLabel}). Please ask me one quick check question to make sure before we start Step ${Math.min(10, activeStep + 1)}.`,
+      message: subjectLang
+        ? `I think I understood Step ${activeStep} (${stepLabel}). Please ask me one quick check question in ${subjectLang.englishName} (${subjectLang.scriptName} script) before we start Step ${Math.min(10, activeStep + 1)}.`
+        : `Teacher, I think I understood Step ${activeStep} (${stepLabel}). Please ask me one quick check question to make sure before we start Step ${Math.min(10, activeStep + 1)}.`,
       forceMalayalam: false,
       lessonStep: activeStep,
       checkUnderstanding: true,
@@ -2470,7 +2528,9 @@ export function ClassroomView({
       primeAudio();
       await streamTutorTurn({
         chapter: activeChapter,
-        message: `Greet ${studentName} warmly on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard, and begin teaching Step ${nextStep} with a friendly question.`,
+        message: subjectLang
+          ? `Congratulate ${studentName} warmly ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script) on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard in ${subjectLang.englishName}, and begin teaching Step ${nextStep} in ${subjectLang.englishName} with a friendly question. Do NOT speak English.`
+          : `Greet ${studentName} warmly on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard, and begin teaching Step ${nextStep} with a friendly question.`,
         forceMalayalam: false,
         lessonStep: nextStep,
         isAutoStart: true,
@@ -2535,7 +2595,7 @@ export function ClassroomView({
       return;
     }
     const rec = new SpeechRec();
-    rec.lang = 'en-IN';
+    rec.lang = lessonSpeechRecLang;
     rec.interimResults = false;
     rec.onresult = (event) => {
       const transcript = event.results?.[0]?.[0]?.transcript ?? '';
@@ -2551,7 +2611,11 @@ export function ClassroomView({
     rec.onend = () => setListening(false);
     recognitionRef.current = rec;
     setListening(true);
-    setMicNote('Listening in English (audio is processed live and never stored)...');
+    setMicNote(
+      subjectLang
+        ? subjectLang.listeningNote
+        : 'Listening in English (audio is processed live and never stored)...',
+    );
     rec.start();
   };
 
@@ -2606,9 +2670,10 @@ export function ClassroomView({
               const count = chapters.filter(
                 (c) => c.subject.toLowerCase() === subj.toLowerCase(),
               ).length;
+              const sLang = getSubjectLanguage(subj);
               return (
                 <option key={subj} value={subj} disabled={count === 0}>
-                  {subj === 'Malayalam' ? 'Malayalam (മലയാളം)' : subj}
+                  {sLang ? `${subj} (${sLang.nativeName})` : subj}
                   {count > 0 ? ` (${count})` : ' — No chapters yet'}
                 </option>
               );
@@ -2616,7 +2681,9 @@ export function ClassroomView({
           </select>
         </div>
         <span className="text-[11px] text-slate-500 dark:text-slate-400">
-          Switch instantly between Mathematics, Science &amp; Malayalam
+          {subjectLang
+            ? `${subjectLang.nativeName} immersion mode · Full lesson in ${subjectLang.englishName}`
+            : 'Switch instantly between subjects & language classes'}
         </span>
       </div>
 
@@ -2862,24 +2929,33 @@ export function ClassroomView({
               <div className="min-w-0">
                 <div className="font-display font-semibold text-sm truncate">{teacherName}</div>
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  English-first · {malayalamAllowed ? 'Malayalam help ready' : 'English only'}
+                  {subjectLang
+                    ? `${subjectLang.nativeName} · Full ${subjectLang.englishName} lesson`
+                    : `English-first · ${malayalamAllowed ? 'Malayalam help ready' : 'English only'}`}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              {malayalamAllowed && (
-                <button
-                  type="button"
-                  onClick={() => setShowMalayalam((v) => !v)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap ${
-                    showMalayalam
-                      ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
+              {subjectLang ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-teal-300 dark:border-teal-700 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 whitespace-nowrap">
                   <Globe className="w-3.5 h-3.5" />
-                  മലയാളം
-                </button>
+                  {subjectLang.nativeName}
+                </span>
+              ) : (
+                malayalamAllowed && (
+                  <button
+                    type="button"
+                    onClick={() => setShowMalayalam((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap ${
+                      showMalayalam
+                        ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    മലയാളം
+                  </button>
+                )
               )}
               <button
                 type="button"
@@ -2935,7 +3011,11 @@ export function ClassroomView({
               )}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              {malayalamAllowed ? (
+              {subjectLang ? (
+                <span className="text-[11px] font-medium text-teal-700 dark:text-teal-300">
+                  Speaking &amp; teaching in {subjectLang.englishName} ({subjectLang.nativeName})
+                </span>
+              ) : malayalamAllowed ? (
                 <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -2957,7 +3037,9 @@ export function ClassroomView({
                   }`}
                 >
                   {loadingVoice
-                    ? 'Preparing Gemini Indian voice...'
+                    ? subjectLang
+                      ? `Preparing ${subjectLang.englishName} voice...`
+                      : 'Preparing Gemini Indian voice...'
                     : isSpeaking
                       ? voiceSource === 'gemini'
                         ? 'Speaking · Gemini Voice'
@@ -3175,7 +3257,7 @@ export function ClassroomView({
                       }`}
                     >
                       <div>{m.messageEn}</div>
-                      {m.role === 'assistant' && m.messageMl && showMalayalam && malayalamAllowed && (
+                      {m.role === 'assistant' && m.messageMl && !isLanguageImmersion && showMalayalam && malayalamAllowed && (
                         <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 text-xs font-malayalam text-teal-800 dark:text-teal-300">
                           {m.messageMl}
                           <button
@@ -3190,11 +3272,18 @@ export function ClassroomView({
                       {m.role === 'assistant' && (
                         <button
                           type="button"
-                          onClick={() => void speakText(m.messageEn, 'en-IN', m.messageMl, true)}
+                          onClick={() =>
+                            void speakText(
+                              m.messageEn,
+                              lessonTtsLang,
+                              isLanguageImmersion ? undefined : m.messageMl,
+                              true,
+                            )
+                          }
                           className="mt-2 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-teal-700"
                         >
                           <Volume2 className="w-3 h-3" />
-                          Speak aloud
+                          {subjectLang ? subjectLang.speakAloudLabel : 'Speak aloud'}
                         </button>
                       )}
                     </div>
@@ -3211,7 +3300,7 @@ export function ClassroomView({
 
           {/* Quick prompts */}
           <div className="px-3 py-1.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-1 shrink-0">
-            {QUICK_COMMANDS.filter((c) => !c.ml || malayalamAllowed).map((cmd) => (
+            {activeQuickCommands.filter((c) => !c.ml || malayalamAllowed).map((cmd) => (
               <button
                 key={cmd.label}
                 type="button"
