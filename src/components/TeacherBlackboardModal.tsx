@@ -10,11 +10,19 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { buildBlackboardVisualSpec } from '../lib/blackboard-visuals.ts';
+import type { DefinitionItem, WorkedExample } from '../types.ts';
+import { BlackboardVisualSketch } from './BlackboardVisualSketch.tsx';
 
 interface TeacherBlackboardModalProps {
   isOpen: boolean;
   teacherName: string;
+  subject?: string;
+  chapterNumber?: number;
   chapterTitle: string;
+  visualMode?: string;
+  workedExamples?: WorkedExample[];
+  keyDefinitions?: DefinitionItem[];
   lines: string[];
   writeCycle: number;
   isWriting: boolean;
@@ -32,7 +40,12 @@ interface TeacherBlackboardModalProps {
 export function TeacherBlackboardModal({
   isOpen,
   teacherName,
+  subject,
+  chapterNumber,
   chapterTitle,
+  visualMode,
+  workedExamples = [],
+  keyDefinitions = [],
   lines,
   writeCycle,
   isWriting,
@@ -46,6 +59,8 @@ export function TeacherBlackboardModal({
   onSendQuickReply,
   onClose,
 }: TeacherBlackboardModalProps) {
+  const [visualView, setVisualView] = useState<'live' | 'worked'>('live');
+  const [workedIdx, setWorkedIdx] = useState(0);
   const [revealedCount, setRevealedCount] = useState(0);
   const [typedLastLine, setTypedLastLine] = useState('');
   const [replaySeed, setReplaySeed] = useState(0);
@@ -169,6 +184,21 @@ export function TeacherBlackboardModal({
   if (!isOpen) return null;
 
   const isStillRevealing = isWriting || revealedCount < lines.length;
+  const activeExample =
+    workedExamples.length > 0 ? workedExamples[workedIdx % workedExamples.length] : undefined;
+  const visualSpec = buildBlackboardVisualSpec({
+    subject,
+    chapterNumber,
+    chapterTitle,
+    visualMode,
+    blackboardLines:
+      visualView === 'worked' && activeExample
+        ? [activeExample.problem, ...activeExample.steps, activeExample.answer]
+        : lines,
+    latestTeacherNote: visualView === 'worked' ? undefined : latestTeacherNote,
+    workedExamples: activeExample ? [activeExample] : workedExamples,
+    keyDefinitions,
+  });
 
   return (
     <div
@@ -270,9 +300,9 @@ export function TeacherBlackboardModal({
           }}
         >
           {/* Teacher's Written Blackboard Steps */}
-          <div className={`${chalkPadOpen ? 'lg:w-3/5' : 'w-full max-w-4xl mx-auto'} space-y-5`}>
+          <div className="lg:w-7/12 space-y-5">
             {lines.length === 0 ? (
-              <div className="py-16 text-center space-y-2">
+              <div className="py-12 text-center space-y-2">
                 <p className="text-lg sm:text-xl text-slate-100/90 font-medium">
                   {isWriting
                     ? `${teacherName} is picking up chalk to write on the board...`
@@ -319,52 +349,112 @@ export function TeacherBlackboardModal({
             )}
           </div>
 
-          {/* Optional Student Rough-Work Chalk Panel */}
-          {chalkPadOpen && (
-            <div className="lg:w-2/5 flex flex-col rounded-xl border border-white/20 bg-[#0F3633] p-3 shrink-0">
-              <div className="flex items-center justify-between gap-2 mb-2">
+          {/* Right Blackboard Pane: Chalk Visual Example + Optional Rough Work Pad */}
+          <div className="lg:w-5/12 flex flex-col gap-4 shrink-0">
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-amber-200">
-                  Your Rough Work Chalk
+                  Visual Example on Board
                 </span>
-                <div className="flex items-center gap-1.5">
-                  {['#F8FAFC', '#FCD34D', '#5EEAD4'].map((c) => (
+                {workedExamples.length > 0 && (
+                  <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#0A2523] border border-white/15">
                     <button
-                      key={c}
                       type="button"
-                      aria-label={`Select chalk ${c}`}
-                      onClick={() => setChalkColor(c)}
-                      className={`w-5 h-5 rounded-full border ${
-                        inkColor === c ? 'border-white scale-110' : 'border-white/30'
+                      onClick={() => setVisualView('live')}
+                      className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors ${
+                        visualView === 'live'
+                          ? 'bg-amber-300 text-slate-950'
+                          : 'text-slate-200 hover:bg-white/10'
                       }`}
-                      style={{ backgroundColor: c }}
-                    />
-                  ))}
-                  <button
-                    type="button"
-                    onClick={handleClearPad}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded border border-white/20 text-slate-100 hover:bg-white/10"
-                  >
-                    <Eraser className="w-3 h-3" />
-                    Clear
-                  </button>
-                </div>
+                    >
+                      Live Class
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisualView('worked')}
+                      className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors ${
+                        visualView === 'worked'
+                          ? 'bg-amber-300 text-slate-950'
+                          : 'text-slate-200 hover:bg-white/10'
+                      }`}
+                    >
+                      Worked Example
+                    </button>
+                  </div>
+                )}
               </div>
-              <canvas
-                ref={canvasRef}
-                width={640}
-                height={420}
-                onPointerDown={handleDown}
-                onPointerMove={handleMove}
-                onPointerUp={() => {
-                  drawingRef.current = false;
-                }}
-                onPointerLeave={() => {
-                  drawingRef.current = false;
-                }}
-                className="w-full flex-1 min-h-[240px] rounded-lg touch-none cursor-crosshair border border-white/15"
+
+              <BlackboardVisualSketch
+                spec={visualSpec}
+                onAskAboutDiagram={onSendQuickReply}
               />
+
+              {visualView === 'worked' && activeExample && (
+                <div className="rounded-xl border border-white/15 bg-[#0F3633] p-3 text-xs text-slate-100 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-teal-200">{activeExample.title}</span>
+                    {workedExamples.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setWorkedIdx((i) => (i + 1) % workedExamples.length)}
+                        className="px-2 py-0.5 rounded border border-white/20 text-[11px] text-amber-200 hover:bg-white/10"
+                      >
+                        Next Example
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-slate-200">{activeExample.problem}</p>
+                  <p className="font-mono text-amber-200">Answer: {activeExample.answer}</p>
+                </div>
+              )}
             </div>
-          )}
+
+            {chalkPadOpen && (
+              <div className="flex flex-col rounded-xl border border-white/20 bg-[#0F3633] p-3 shrink-0">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="text-xs font-semibold text-amber-200">
+                    Your Rough Work Chalk
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {['#F8FAFC', '#FCD34D', '#5EEAD4'].map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        aria-label={`Select chalk ${c}`}
+                        onClick={() => setChalkColor(c)}
+                        className={`w-5 h-5 rounded-full border ${
+                          inkColor === c ? 'border-white scale-110' : 'border-white/30'
+                        }`}
+                        style={{ backgroundColor: c }}
+                      />
+                    ))}
+                    <button
+                      type="button"
+                      onClick={handleClearPad}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded border border-white/20 text-slate-100 hover:bg-white/10"
+                    >
+                      <Eraser className="w-3 h-3" />
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <canvas
+                  ref={canvasRef}
+                  width={640}
+                  height={320}
+                  onPointerDown={handleDown}
+                  onPointerMove={handleMove}
+                  onPointerUp={() => {
+                    drawingRef.current = false;
+                  }}
+                  onPointerLeave={() => {
+                    drawingRef.current = false;
+                  }}
+                  className="w-full h-[200px] rounded-lg touch-none cursor-crosshair border border-white/15"
+                />
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Bottom Chalk Tray + Quick Reply Bar */}

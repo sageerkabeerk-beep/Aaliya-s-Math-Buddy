@@ -1,18 +1,37 @@
 import { useEffect, useRef, useState } from 'react';
 import { Eraser, Maximize2, PenTool } from 'lucide-react';
+import { buildBlackboardVisualSpec } from '../lib/blackboard-visuals.ts';
+import type { DefinitionItem, WorkedExample } from '../types.ts';
+import { BlackboardVisualSketch } from './BlackboardVisualSketch.tsx';
 
 interface ScratchpadCanvasProps {
   teacherName?: string;
+  subject?: string;
+  chapterNumber?: number;
+  chapterTitle?: string;
+  visualMode?: string;
+  workedExamples?: WorkedExample[];
+  keyDefinitions?: DefinitionItem[];
+  latestTeacherNote?: string;
   teacherLines?: string[];
   isWriting?: boolean;
   onExpandFullscreen?: () => void;
+  onAskAboutDiagram?: (prompt: string) => void;
 }
 
 export function ScratchpadCanvas({
   teacherName = 'Meera Teacher',
+  subject,
+  chapterNumber,
+  chapterTitle = 'Classroom Lesson',
+  visualMode,
+  workedExamples = [],
+  keyDefinitions = [],
+  latestTeacherNote,
   teacherLines = [],
   isWriting = false,
   onExpandFullscreen,
+  onAskAboutDiagram,
 }: ScratchpadCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
@@ -96,20 +115,39 @@ export function ScratchpadCanvas({
             </button>
           )}
         </div>
-        {teacherLines.length > 0 ? (
-          <ol className="space-y-1.5 text-xs sm:text-sm leading-relaxed">
-            {teacherLines.map((line, i) => (
-              <li key={i} className="flex items-start gap-2">
-                <span className="font-mono text-amber-300 font-bold shrink-0">{i + 1}.</span>
-                <span className="whitespace-pre-wrap">{line}</span>
-              </li>
-            ))}
-          </ol>
-        ) : (
-          <p className="text-xs text-slate-200/80">
-            Teacher notes and worked steps will appear here as the lesson progresses.
-          </p>
-        )}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+          <div>
+            {teacherLines.length > 0 ? (
+              <ol className="space-y-1.5 text-xs sm:text-sm leading-relaxed">
+                {teacherLines.map((line, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <span className="font-mono text-amber-300 font-bold shrink-0">{i + 1}.</span>
+                    <span className="whitespace-pre-wrap">{line}</span>
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="text-xs text-slate-200/80">
+                Teacher notes and worked steps will appear here as the lesson progresses.
+              </p>
+            )}
+          </div>
+
+          <BlackboardVisualSketch
+            compact
+            spec={buildBlackboardVisualSpec({
+              subject,
+              chapterNumber,
+              chapterTitle,
+              visualMode,
+              blackboardLines: teacherLines,
+              latestTeacherNote,
+              workedExamples,
+              keyDefinitions,
+            })}
+            onAskAboutDiagram={onAskAboutDiagram}
+          />
+        </div>
       </div>
 
       {/* Student Rough Work Chalkboard */}

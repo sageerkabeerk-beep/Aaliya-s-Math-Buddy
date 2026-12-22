@@ -2,6 +2,10 @@ import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  buildBlackboardVisualSpec,
+  drawCanvasBlackboardVisual,
+} from '../lib/blackboard-visuals.ts';
 
 export type TeacherExpression =
   | 'welcoming'
@@ -15,6 +19,8 @@ type CameraPreset = 'classroom' | 'face' | 'board';
 interface Classroom3DProps {
   teacherName: string;
   avatarStyle: 'classic_teal' | 'warm_amber' | 'academic_slate';
+  subject?: string;
+  chapterNumber?: number;
   chapterTitle: string;
   blackboardLines: string[];
   expression: TeacherExpression;
@@ -458,6 +464,7 @@ function drawBlackboardTexture(
   teacherName: string,
   boardBg: string,
   isWriting = false,
+  visualOpts?: { subject?: string; chapterNumber?: number; visualMode?: string },
 ) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -512,11 +519,12 @@ function drawBlackboardTexture(
   ctx.lineTo(w - 48, 124);
   ctx.stroke();
 
-  // Chalk writing lines
+  // Chalk writing lines (left 55% of the blackboard)
   ctx.fillStyle = '#f8fafc';
-  ctx.font = '24px "DM Sans", sans-serif';
-  let y = 172;
-  const maxLines = 8;
+  ctx.font = '21px "DM Sans", sans-serif';
+  let y = 166;
+  const maxLines = 7;
+  const maxTextWidth = 524;
   const items =
     lines.length > 0 ? lines.slice(0, maxLines) : ['Ask me a question or press Next Step!'];
 
@@ -528,21 +536,31 @@ function drawBlackboardTexture(
     let current = '';
     for (const word of words) {
       const test = current ? `${current} ${word}` : word;
-      if (ctx.measureText(test).width > w - 104 && current) {
-        ctx.fillText(current, 52, y);
-        y += 33;
+      if (ctx.measureText(test).width > maxTextWidth && current) {
+        ctx.fillText(current, 48, y);
+        y += 28;
         current = word;
-        if (y > h - 40) break;
+        if (y > h - 38) break;
       } else {
         current = test;
       }
     }
-    if (current && y <= h - 40) {
-      ctx.fillText(current, 52, y);
-      y += 40;
+    if (current && y <= h - 38) {
+      ctx.fillText(current, 48, y);
+      y += 36;
     }
-    if (y > h - 40) break;
+    if (y > h - 38) break;
   }
+
+  // Chalk visual example diagram (right 39% of the blackboard)
+  const visualSpec = buildBlackboardVisualSpec({
+    subject: visualOpts?.subject,
+    chapterNumber: visualOpts?.chapterNumber,
+    chapterTitle,
+    visualMode: visualOpts?.visualMode,
+    blackboardLines: lines,
+  });
+  drawCanvasBlackboardVisual(ctx, 594, 146, w - 636, h - 186, visualSpec);
 }
 
 /** Smoothly sculpt a SphereGeometry into a realistic human female head contour. */
@@ -610,6 +628,8 @@ function buildSculptedHeadGeometry(): THREE.BufferGeometry {
 export function Classroom3D({
   teacherName,
   avatarStyle,
+  subject,
+  chapterNumber,
   chapterTitle,
   blackboardLines,
   expression,
@@ -683,6 +703,7 @@ export function Classroom3D({
         teacherName,
         palette.boardBg,
         isWriting,
+        { subject, chapterNumber, visualMode },
       );
       boardRef.current.texture.needsUpdate = true;
     }
@@ -698,6 +719,8 @@ export function Classroom3D({
     reducedMotion,
     visualMode,
     avatarStyle,
+    subject,
+    chapterNumber,
     chapterTitle,
     blackboardLines,
     teacherName,
@@ -939,7 +962,15 @@ export function Classroom3D({
     const boardCanvas = document.createElement('canvas');
     boardCanvas.width = 1024;
     boardCanvas.height = 576;
-    drawBlackboardTexture(boardCanvas, chapterTitle, blackboardLines, teacherName, palette.boardBg);
+    drawBlackboardTexture(
+      boardCanvas,
+      chapterTitle,
+      blackboardLines,
+      teacherName,
+      palette.boardBg,
+      isWriting,
+      { subject, chapterNumber, visualMode },
+    );
 
     const boardTex = trackTex(new THREE.CanvasTexture(boardCanvas));
     boardTex.colorSpace = THREE.SRGBColorSpace;

@@ -3141,6 +3141,8 @@ export function ClassroomView({
           <Classroom3D
             teacherName={teacherName}
             avatarStyle={avatarStyle}
+            subject={activeChapter.subject}
+            chapterNumber={activeChapter.chapterNumber}
             chapterTitle={`Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`}
             blackboardLines={blackboardLines}
             expression={expression}
@@ -3223,9 +3225,19 @@ export function ClassroomView({
               ) : activeTab === 'scratchpad' ? (
                 <ScratchpadCanvas
                   teacherName={teacherName}
+                  subject={activeChapter.subject}
+                  chapterNumber={activeChapter.chapterNumber}
+                  chapterTitle={`Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`}
+                  visualMode={activeChapter.visualMode}
+                  workedExamples={activeChapter.workedExamples}
+                  keyDefinitions={activeChapter.keyDefinitions}
+                  latestTeacherNote={[...messages].reverse().find((m) => m.role === 'assistant')?.messageEn?.trim() || undefined}
                   teacherLines={blackboardLines}
                   isWriting={isTeacherWriting}
                   onExpandFullscreen={() => setBoardFullscreenOpen(true)}
+                  onAskAboutDiagram={(prompt) => {
+                    void handleSend(prompt);
+                  }}
                 />
               ) : (
                 <QuickStudyKit
@@ -3837,7 +3849,12 @@ export function ClassroomView({
       <TeacherBlackboardModal
         isOpen={boardFullscreenOpen}
         teacherName={teacherName}
+        subject={activeChapter.subject}
+        chapterNumber={activeChapter.chapterNumber}
         chapterTitle={`Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`}
+        visualMode={activeChapter.visualMode}
+        workedExamples={activeChapter.workedExamples}
+        keyDefinitions={activeChapter.keyDefinitions}
         lines={blackboardLines}
         writeCycle={boardWriteCycle}
         isWriting={isTeacherWriting}
