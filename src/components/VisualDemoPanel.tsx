@@ -1,11 +1,16 @@
 import { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from 'lucide-react';
+import { Box, ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from 'lucide-react';
 import { isMathSubject } from '../lib/subjects.ts';
 import {
   GENERATED_IMAGES,
   type DefinitionItem,
   type WorkedExample,
 } from '../types.ts';
+import {
+  get3DThemeLabel,
+  resolve3DTheme,
+  VideoLesson3DStage,
+} from './VideoLesson3DStage.tsx';
 
 interface VisualDemoPanelProps {
   subject?: string;
@@ -81,6 +86,7 @@ export function VisualDemoPanel({
 }: VisualDemoPanelProps) {
   const isMath = isMathSubject(subject);
   const [playing, setPlaying] = useState(false);
+  const [viewMode, setViewMode] = useState<'2d' | '3d'>('2d');
 
   // Interactive parameters across visualizers
   const [fractionDenom, setFractionDenom] = useState(8);
@@ -1387,7 +1393,32 @@ export function VisualDemoPanel({
             Drag sliders, tap buttons, or press Play to see how it works
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-200/75 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setViewMode('2d')}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                viewMode === '2d'
+                  ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              2D Visual
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('3d')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                viewMode === '3d'
+                  ? 'bg-amber-500 text-slate-950 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Box className="w-3.5 h-3.5" />
+              3D Animation
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => setPlaying((p) => !p)}
@@ -1408,7 +1439,30 @@ export function VisualDemoPanel({
         </div>
       </div>
 
-      {content}
+      {viewMode === '3d' ? (
+        <div className="space-y-2.5">
+          <div className="relative w-full h-[260px] sm:h-[300px] rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 bg-[#0D2D2B]">
+            <VideoLesson3DStage
+              subject={subject}
+              visualMode={visualMode}
+              isPlaying={playing}
+              progress={playing ? 0.85 : 0.65}
+              reducedMotion={reducedMotion}
+            />
+            <div className="pointer-events-none absolute top-3 left-3 px-2.5 py-1 rounded-md bg-black/55 text-xs font-medium text-teal-100">
+              {get3DThemeLabel(resolve3DTheme(subject, visualMode))}
+            </div>
+            <div className="pointer-events-none absolute bottom-3 right-3 px-2.5 py-1 rounded-md bg-black/55 text-[11px] text-amber-200">
+              Drag with mouse or touch to spin!
+            </div>
+          </div>
+          <p className="text-xs text-slate-600 dark:text-slate-300">
+            Spin the 3D model to explore {chapterTitle} from every angle. Press <strong>Play</strong> to speed up the animation or switch back to <strong>2D Visual</strong> for interactive sliders!
+          </p>
+        </div>
+      ) : (
+        content
+      )}
 
       {/* Step-by-step Textbook Worked Example */}
       {activeExample && (

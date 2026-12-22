@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/appwrite.ts';
+import { claimAudioChannel, registerAudioChannel } from '../lib/audio-bus.ts';
 import {
   invokeTauri,
   isTauriDesktop,
@@ -342,6 +343,15 @@ export function ClassroomView({
     setIsSpeaking(false);
     setLoadingVoice(false);
   };
+
+  const stopSpeakingRef = useRef(stopSpeaking);
+  stopSpeakingRef.current = stopSpeaking;
+
+  useEffect(() => {
+    return registerAudioChannel('classroom', () => {
+      stopSpeakingRef.current();
+    });
+  }, []);
 
   // Synchronously prime AudioContext inside a user gesture so async TTS fetches never lose unlock permission
   const primeAudio = () => {
@@ -1411,6 +1421,7 @@ export function ClassroomView({
   ) => {
     if (!voiceEnabledRef.current && !bypassMute) return;
     if (bypassMute) primeAudio();
+    claimAudioChannel('classroom');
     stopSpeaking();
     const token = speakTokenRef.current;
 

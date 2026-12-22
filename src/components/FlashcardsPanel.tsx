@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronLeft,
@@ -8,8 +8,12 @@ import {
   RotateCcw,
   RotateCw,
   Shuffle,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
+import { claimAudioChannel, registerAudioChannel } from '../lib/audio-bus.ts';
 import { isMathSubject } from '../lib/subjects.ts';
+import { pickPreferredBrowserVoice } from '../lib/voice-models.ts';
 import type { TextbookChapter } from '../types.ts';
 
 export type FlashcardStatus = 'got_it' | 'need_practice';
@@ -72,20 +76,24 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
   const formulaTabLabel = isMath ? 'Formulas' : 'Key Facts';
 
   const baseCards = useMemo<FlashcardItem[]>(() => {
-    const defs: FlashcardItem[] = (chapter.keyDefinitions ?? []).map((def, idx) => ({
-      id: `def:${idx}:${def.term}`,
-      kind: 'definition',
-      frontTitle: def.term,
-      backMain: def.definitionEn,
-      backSubMl: def.definitionMl?.trim() || undefined,
-    }));
-    const formulas: FlashcardItem[] = (chapter.formulas ?? []).map((f, idx) => ({
-      id: `fml:${idx}:${f.label}`,
-      kind: 'formula',
-      frontTitle: f.label,
-      backMain: f.expression,
-      backNote: f.note?.trim() || undefined,
-    }));
+    const defs: FlashcardItem[] = (Array.isArray(chapter.keyDefinitions) ? chapter.keyDefinitions : [])
+      .filter((def) => def && String(def.term ?? '').trim() && String(def.definitionEn ?? '').trim())
+      .map((def, idx) => ({
+        id: `def:${idx}:${String(def.term).trim()}`,
+        kind: 'definition',
+        frontTitle: String(def.term).trim(),
+        backMain: String(def.definitionEn).trim(),
+        backSubMl: String(def.definitionMl ?? '').trim() || undefined,
+      }));
+    const formulas: FlashcardItem[] = (Array.isArray(chapter.formulas) ? chapter.formulas : [])
+      .filter((f) => f && String(f.label ?? '').trim() && String(f.expression ?? '').trim())
+      .map((f, idx) => ({
+        id: `fml:${idx}:${String(f.label).trim()}`,
+        kind: 'formula',
+        frontTitle: String(f.label).trim(),
+        backMain: String(f.expression).trim(),
+        backNote: String(f.note ?? '').trim() || undefined,
+      }));
     return [...defs, ...formulas];
   }, [chapter.keyDefinitions, chapter.formulas]);
 
@@ -97,14 +105,40 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isFlipped, setIsFlipped] = useState(false);
   const [showMalayalam, setShowMalayalam] = useState(true);
+  const [isReading, setIsReading] = useState(false);
+  const [feedback, setFeedback] = useState<string>('');
+  const feedbackTimerRef = useRef<number | null>(null);
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+
+  const stopReading = useCallback(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore
+      }
+    }
+    setIsReading(false);
+  }, []);
 
   useEffect(() => {
+    const unregister = registerAudioChannel('flashcard', stopReading);
+    return () => {
+      unregister();
+      stopReading();
+      if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    };
+  }, [stopReading]);
+
+  useEffect(() => {
+    stopReading();
     setStatuses(loadStatuses(chapter.id));
     setFilter('all');
     setShuffledIds(null);
     setCurrentIndex(0);
     setIsFlipped(false);
-  }, [chapter.id]);
+    setFeedback('');
+  }, [chapter.id, stopReading]);
 
   const defCount = useMemo(
     () => baseCards.filter((c) => c.kind === 'definition').length,
@@ -155,48 +189,111 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
     }
   }, [filter, needPracticeCount]);
 
+  const showTransientFeedback = useCallback((msg: string) => {
+    setFeedback(msg);
+    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = window.setTimeout(() => setFeedback(''), 1800);
+  }, []);
+
+  const flipCard = useCallback(() => {
+    stopReading();
+    setIsFlipped((prev) => !prev);
+  }, [stopReading]);
+
   const goPrev = useCallback(() => {
     if (deck.length <= 1) return;
-    setCurrentIndex((prev) => (prev - 1 + deck.length) % deck.length);
+    stopReading();
     setIsFlipped(false);
-  }, [deck.length]);
+    setCurrentIndex((prev) => (prev - 1 + deck.length) % deck.length);
+  }, [deck.length, stopReading]);
 
   const goNext = useCallback(() => {
     if (deck.length <= 1) return;
-    setCurrentIndex((prev) => (prev + 1) % deck.length);
+    stopReading();
     setIsFlipped(false);
-  }, [deck.length]);
+    setCurrentIndex((prev) => (prev + 1) % deck.length);
+  }, [deck.length, stopReading]);
+
+  const handleReadAloud = useCallback(() => {
+    if (!activeCard) return;
+    if (isReading) {
+      stopReading();
+      return;
+    }
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    claimAudioChannel('flashcard');
+    stopReading();
+
+    const text = isFlipped
+      ? `${activeCard.frontTitle}. ${activeCard.backMain}${activeCard.backNote ? `. ${activeCard.backNote}` : ''}`
+      : activeCard.frontTitle;
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'en-IN';
+    utter.rate = 0.94;
+    const preferred = pickPreferredBrowserVoice(window.speechSynthesis.getVoices(), 'en-IN', 'female');
+    if (preferred) utter.voice = preferred;
+    utter.onend = () => setIsReading(false);
+    utter.onerror = () => setIsReading(false);
+    setIsReading(true);
+    window.speechSynthesis.speak(utter);
+  }, [activeCard, isFlipped, isReading, stopReading]);
 
   const handleMark = useCallback(
     (status: FlashcardStatus) => {
       if (!activeCard) return;
+      stopReading();
       const next = { ...statuses, [activeCard.id]: status };
       setStatuses(next);
       saveStatuses(chapter.id, next);
+      showTransientFeedback(
+        status === 'got_it' ? 'Marked as Got It!' : 'Saved to Need Practice',
+      );
 
-      // Advance smoothly to the next card when reviewing a deck with multiple cards
-      if (deck.length > 1 && !(filter === 'need_practice' && status === 'got_it')) {
-        setCurrentIndex((prev) => (prev + 1) % deck.length);
+      // Move smoothly to the next card (prefer next unmastered card when in "all")
+      if (filter === 'need_practice' && status === 'got_it') {
+        setIsFlipped(false);
+        return;
       }
-      setIsFlipped(false);
+
+      if (deck.length > 1) {
+        let nextIdx = (safeIndex + 1) % deck.length;
+        if (filter === 'all' && status === 'got_it') {
+          for (let offset = 1; offset < deck.length; offset += 1) {
+            const candidateIdx = (safeIndex + offset) % deck.length;
+            const candidate = deck[candidateIdx];
+            if (candidate && next[candidate.id] !== 'got_it') {
+              nextIdx = candidateIdx;
+              break;
+            }
+          }
+        }
+        setIsFlipped(false);
+        setCurrentIndex(nextIdx);
+      } else {
+        setIsFlipped(false);
+      }
     },
-    [activeCard, statuses, chapter.id, deck.length, filter],
+    [activeCard, statuses, chapter.id, deck, filter, safeIndex, showTransientFeedback, stopReading],
   );
 
   const handleShuffle = () => {
     if (baseCards.length <= 1) return;
+    stopReading();
     setShuffledIds(shuffleArray(baseCards.map((c) => c.id)));
     setCurrentIndex(0);
     setIsFlipped(false);
+    showTransientFeedback('Deck shuffled!');
   };
 
   const handleResetDeck = () => {
+    stopReading();
     setStatuses({});
     saveStatuses(chapter.id, {});
     setShuffledIds(null);
     setFilter('all');
     setCurrentIndex(0);
     setIsFlipped(false);
+    showTransientFeedback('Progress reset');
   };
 
   useEffect(() => {
@@ -218,11 +315,18 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         goNext();
+      } else if (
+        (e.key === ' ' || e.key === 'Enter') &&
+        wrapperRef.current?.contains(document.activeElement) &&
+        document.activeElement?.tagName !== 'BUTTON'
+      ) {
+        e.preventDefault();
+        flipCard();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeCard, goPrev, goNext]);
+  }, [activeCard, goPrev, goNext, flipCard]);
 
   if (baseCards.length === 0) {
     return (
@@ -242,15 +346,17 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
   const practicePct = Math.round((needPracticeCount / baseCards.length) * 100);
   const activeStatus = activeCard ? statuses[activeCard.id] : undefined;
   const hasAnyMalayalam = baseCards.some((c) => Boolean(c.backSubMl));
+  const minCardHeight = compact ? 'min-h-[150px]' : 'min-h-[195px]';
 
   return (
-    <div className={compact ? 'space-y-2.5' : 'space-y-3.5'}>
+    <div ref={wrapperRef} className={compact ? 'space-y-2.5' : 'space-y-3.5'}>
       {/* Filter row & quick actions */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => {
+              stopReading();
               setFilter('all');
               setCurrentIndex(0);
               setIsFlipped(false);
@@ -267,6 +373,7 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
             <button
               type="button"
               onClick={() => {
+                stopReading();
                 setFilter('definition');
                 setCurrentIndex(0);
                 setIsFlipped(false);
@@ -284,6 +391,7 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
             <button
               type="button"
               onClick={() => {
+                stopReading();
                 setFilter('formula');
                 setCurrentIndex(0);
                 setIsFlipped(false);
@@ -301,6 +409,7 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
             <button
               type="button"
               onClick={() => {
+                stopReading();
                 setFilter('need_practice');
                 setCurrentIndex(0);
                 setIsFlipped(false);
@@ -334,6 +443,19 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
           )}
           <button
             type="button"
+            onClick={handleReadAloud}
+            title={isReading ? 'Stop reading' : 'Read card aloud'}
+            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+              isReading
+                ? 'border-teal-600 bg-teal-700 text-white'
+                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {isReading ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+            {!compact && <span>{isReading ? 'Stop' : 'Listen'}</span>}
+          </button>
+          <button
+            type="button"
             onClick={handleShuffle}
             disabled={baseCards.length <= 1}
             title="Shuffle deck"
@@ -360,6 +482,11 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
           <span className="font-mono-num">
             Card {deck.length === 0 ? 0 : safeIndex + 1} of {deck.length}
             {shuffledIds ? ' · Shuffled' : ''}
+            {feedback && (
+              <span className="ml-2 font-sans font-semibold text-teal-700 dark:text-teal-400">
+                {feedback}
+              </span>
+            )}
           </span>
           <span className="flex items-center gap-2 font-mono-num">
             <span className="text-teal-700 dark:text-teal-400 font-medium">
@@ -387,53 +514,60 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
         </div>
       </div>
 
-      {/* Active flip card */}
+      {/* True 3D flip card */}
       {activeCard && (
-        <button
-          type="button"
-          onClick={() => setIsFlipped((prev) => !prev)}
-          aria-pressed={isFlipped}
-          className={`w-full text-left rounded-xl border transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-teal-500/60 flex flex-col justify-between ${
-            compact ? 'min-h-[155px] p-4' : 'min-h-[195px] p-5'
-          } ${
-            isFlipped
-              ? activeCard.kind === 'formula'
-                ? 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-300 dark:border-amber-700/70'
-                : 'bg-teal-50/70 dark:bg-teal-950/25 border-teal-300 dark:border-teal-700/70'
-              : 'bg-slate-50 dark:bg-[#0D131A] border-slate-200 dark:border-slate-700 hover:border-teal-400 dark:hover:border-teal-600'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2 w-full">
-            <span
-              className={`text-[10px] font-semibold uppercase tracking-wider ${
-                activeCard.kind === 'formula'
-                  ? 'text-amber-700 dark:text-amber-400'
-                  : 'text-teal-700 dark:text-teal-400'
-              }`}
+        <div className="flashcard-scene">
+          <div
+            role="button"
+            tabIndex={0}
+            aria-pressed={isFlipped}
+            aria-label={isFlipped ? 'Flashcard answer. Click to show prompt.' : 'Flashcard prompt. Click to flip and reveal answer.'}
+            onClick={flipCard}
+            onKeyDown={(e) => {
+              if (e.key === ' ' || e.key === 'Enter') {
+                e.preventDefault();
+                flipCard();
+              }
+            }}
+            className={`flashcard-inner cursor-pointer rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500/60 ${
+              isFlipped ? 'is-flipped' : ''
+            }`}
+          >
+            {/* Front face */}
+            <div
+              className={`flashcard-face rounded-xl border border-slate-200 dark:border-slate-700 hover:border-teal-400 dark:hover:border-teal-600 bg-slate-50 dark:bg-[#0D131A] flex flex-col justify-between ${
+                compact ? 'p-3.5' : 'p-5'
+              } ${minCardHeight}`}
             >
-              {activeCard.kind === 'formula'
-                ? isMath
-                  ? 'Formula'
-                  : 'Key Fact'
-                : 'Definition'}{' '}
-              · {isFlipped ? 'Answer' : 'Prompt'}
-            </span>
-            {activeStatus && (
-              <span
-                className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
-                  activeStatus === 'got_it'
-                    ? 'bg-teal-100 text-teal-800 dark:bg-teal-900/50 dark:text-teal-300'
-                    : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
-                }`}
-              >
-                {activeStatus === 'got_it' ? 'Got It' : 'Need Practice'}
-              </span>
-            )}
-          </div>
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span
+                  className={`text-[10px] font-semibold uppercase tracking-wider ${
+                    activeCard.kind === 'formula'
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-teal-700 dark:text-teal-400'
+                  }`}
+                >
+                  {activeCard.kind === 'formula'
+                    ? isMath
+                      ? 'Formula'
+                      : 'Key Fact'
+                    : 'Definition'}{' '}
+                  · Front
+                </span>
+                {activeStatus && (
+                  <span
+                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
+                      activeStatus === 'got_it'
+                        ? 'bg-teal-100 text-teal-800 dark:bg-teal-900/50 dark:text-teal-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                    }`}
+                  >
+                    {activeStatus === 'got_it' ? 'Got It' : 'Need Practice'}
+                  </span>
+                )}
+              </div>
 
-          <div className="py-3 w-full">
-            {!isFlipped ? (
-              <div className="text-center space-y-1.5">
+              <div className="py-3 text-center space-y-1.5">
                 <p
                   className={`font-display font-semibold text-slate-900 dark:text-slate-50 leading-snug ${
                     compact ? 'text-lg' : 'text-2xl'
@@ -449,17 +583,50 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
                     : 'Say the meaning in your own words, then flip to check.'}
                 </p>
               </div>
-            ) : (
-              <div className="space-y-2 text-center">
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+
+              <div className="flex items-center justify-center gap-1.5 text-[11px] font-medium text-teal-700 dark:text-teal-400">
+                <RotateCw className="w-3 h-3" />
+                <span>Tap card to flip</span>
+              </div>
+            </div>
+
+            {/* Back face */}
+            <div
+              className={`flashcard-face flashcard-back rounded-xl border flex flex-col justify-between ${
+                compact ? 'p-3.5' : 'p-5'
+              } ${minCardHeight} ${
+                activeCard.kind === 'formula'
+                  ? 'bg-amber-50/90 dark:bg-amber-950/35 border-amber-300 dark:border-amber-700/80'
+                  : 'bg-teal-50/90 dark:bg-teal-950/35 border-teal-300 dark:border-teal-700/80'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span
+                  className={`text-[10px] font-semibold uppercase tracking-wider ${
+                    activeCard.kind === 'formula'
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-teal-700 dark:text-teal-400'
+                  }`}
+                >
+                  {activeCard.kind === 'formula'
+                    ? isMath
+                      ? 'Formula'
+                      : 'Key Fact'
+                    : 'Definition'}{' '}
+                  · Answer
+                </span>
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate max-w-[60%]">
                   {activeCard.frontTitle}
-                </p>
+                </span>
+              </div>
+
+              <div className="py-2.5 space-y-2 text-center">
                 <p
                   className={`leading-relaxed text-slate-900 dark:text-slate-50 ${
                     activeCard.kind === 'formula'
-                      ? `font-mono-num font-semibold ${compact ? 'text-base' : 'text-xl'}`
+                      ? `font-mono-num font-semibold ${compact ? 'text-sm sm:text-base' : 'text-xl'}`
                       : compact
-                        ? 'text-sm font-medium'
+                        ? 'text-xs sm:text-sm font-medium'
                         : 'text-base font-medium'
                   }`}
                 >
@@ -476,14 +643,14 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
                   </p>
                 )}
               </div>
-            )}
-          </div>
 
-          <div className="flex items-center justify-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 w-full">
-            <RotateCw className="w-3 h-3" />
-            <span>{isFlipped ? 'Click to see prompt' : 'Click to flip · ← / → for Prev / Next'}</span>
+              <div className="flex items-center justify-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                <RotateCw className="w-3 h-3" />
+                <span>Tap card to see prompt</span>
+              </div>
+            </div>
           </div>
-        </button>
+        </div>
       )}
 
       {/* Navigation & self-assessment controls */}
@@ -497,6 +664,14 @@ export function FlashcardsPanel({ chapter, compact = false }: FlashcardsPanelPro
           >
             <ChevronLeft className="w-3.5 h-3.5" />
             Prev
+          </button>
+          <button
+            type="button"
+            onClick={flipCard}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            {isFlipped ? 'Prompt' : 'Flip'}
           </button>
           <button
             type="button"
