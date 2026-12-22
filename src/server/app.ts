@@ -833,8 +833,12 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
     let saved;
     if (prevRow) {
       const nextStep = Math.max(Number(prevRow['currentStep'] ?? 0), stepIndex);
-      const completionPct = Math.min(100, Math.round((nextStep / 10) * 100));
-      const status = completionPct >= 100 ? 'completed' : 'in_progress';
+      const alreadyMastered =
+        String(prevRow['status'] ?? '') === 'completed' && Number(prevRow['accuracyPct'] ?? 0) >= 80;
+      const rawPct = Math.round((nextStep / 10) * 100);
+      // Step 10 reaches 90% until the student passes the formal Chapter Examination (>= 80%).
+      const completionPct = alreadyMastered ? 100 : Math.min(nextStep >= 10 ? 90 : 85, rawPct);
+      const status = alreadyMastered ? 'completed' : 'in_progress';
       saved = await tablesDB.updateRow(
         databaseId,
         COLLECTIONS.studentProgress,
@@ -848,7 +852,7 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
         },
       );
     } else {
-      const completionPct = Math.min(100, Math.round((stepIndex / 10) * 100));
+      const completionPct = Math.min(stepIndex >= 10 ? 90 : 85, Math.round((stepIndex / 10) * 100));
       saved = await tablesDB.createRow(
         databaseId,
         COLLECTIONS.studentProgress,
@@ -858,7 +862,7 @@ app.post('/api/progress/step', requireAuth, async (req: AuthRequest, res: Respon
           chapterId: resolvedChapterId,
           currentStep: stepIndex,
           completionPct,
-          status: completionPct >= 100 ? 'completed' : 'in_progress',
+          status: 'in_progress',
           accuracyPct: 0,
           correctCount: 0,
           incorrectCount: 0,
@@ -1346,6 +1350,8 @@ const tutorChatSchema = z.object({
   lessonStep: z.number().int().min(1).max(10).optional(),
   isAutoStart: z.boolean().optional(),
   checkUnderstanding: z.boolean().optional(),
+  doubtSession: z.boolean().optional(),
+  remedialTopics: z.array(z.string().max(160)).max(8).optional(),
   questionMode: questionModeSchema,
   imageBase64: z.string().max(5_500_000).optional(),
   imageMimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']).optional(),
@@ -1371,6 +1377,32 @@ async function getStudentNameCached(studentId: string): Promise<string> {
   }
 }
 
+async function getPreviousChapterContext(chapter: ReturnType<typeof staticChaptersFallback>[number]): Promise<string> {
+  if (chapter.chapterNumber <= 1) return '';
+  const subj = normalizeSubjectName(chapter.subject).toLowerCase();
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const res = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [Query.limit(120)]);
+    const all = res.rows.map((d) => mapChapterDoc(d as unknown as Record<string, unknown>));
+    const prev = all.find(
+      (c) =>
+        normalizeSubjectName(c.subject).toLowerCase() === subj &&
+        c.chapterNumber === chapter.chapterNumber - 1,
+    );
+    if (prev) return `Chapter ${prev.chapterNumber}: "${prev.title}" (${prev.summary.slice(0, 140)})`;
+  } catch {
+    // fallback below
+  }
+  const fallbackPrev = staticChaptersFallback().find(
+    (c) =>
+      normalizeSubjectName(c.subject).toLowerCase() === subj &&
+      c.chapterNumber === chapter.chapterNumber - 1,
+  );
+  return fallbackPrev
+    ? `Chapter ${fallbackPrev.chapterNumber}: "${fallbackPrev.title}" (${fallbackPrev.summary.slice(0, 140)})`
+    : '';
+}
+
 async function prepareTutorContext(params: {
   studentId: string;
   chapterId: string;
@@ -1379,6 +1411,8 @@ async function prepareTutorContext(params: {
   lessonStep: number;
   isAutoStart?: boolean;
   checkUnderstanding?: boolean;
+  doubtSession?: boolean;
+  remedialTopics?: string[];
   questionMode?: z.infer<typeof questionModeSchema>;
 }) {
   const { tablesDB, databaseId } = getAdminAppwrite();
@@ -1393,7 +1427,7 @@ async function prepareTutorContext(params: {
             Query.equal('studentId', params.studentId),
             Query.equal('chapterId', params.chapterId),
             Query.orderDesc('$createdAt'),
-            Query.limit(6),
+            Query.limit(8),
           ])
           .catch(() => ({ rows: [] })),
   ]);
@@ -1407,33 +1441,73 @@ async function prepareTutorContext(params: {
   const targetLangDesc = subjectLang
     ? `${subjectLang.englishName} (${subjectLang.nativeName}, ${subjectLang.scriptName} script)`
     : 'English';
+  const prevChapterInfo = await getPreviousChapterContext(chapter);
+  const hasRemedial = Array.isArray(params.remedialTopics) && params.remedialTopics.length > 0;
+
+  const stepStageGuide: Record<number, string> = {
+    1: 'Stage 1 (Class Opening): Greet warmly, introduce subject & chapter, explain today’s learning goals, connect with previously learned concepts, and spark curiosity with one friendly question.',
+    2: 'Stage 2 (Concept-by-Concept Lesson): Teach one core concept in simple, student-friendly words; unpack any difficult terminology; never rush or skip key ideas; ask a short check question.',
+    3: 'Stage 3 (Real-Life Examples & Analogy): Give a practical Indian/Kerala daily-life example, story, or analogy for the concept, then ask the student to connect or explain it in their own words.',
+    4: 'Stage 4 (Worked Example — How & Why): Walk through a worked example step by step explaining HOW and WHY each step works (not just the final answer), summarize the takeaway, and invite the student to try a small step.',
+    5: 'Stage 5 (Interactive Q&A Participation): Ask one focused question and let the student explain in their own words. Do NOT reveal the answer first; wait for their attempt.',
+    6: 'Stage 6 (Dedicated Doubt-Clearing Session): Summarize what was covered so far and proactively invite doubts ("Before we move forward, let’s discuss today’s lesson. Do you have any doubts or questions?"). Do not consider a doubt resolved until the student confirms understanding.',
+    7: 'Stage 7 (Understanding Check Round): Ask ONE clear question at a time to test real understanding. Evaluate carefully: praise right parts, gently explain mistakes if wrong (never say just "Wrong"), give a fresh example, and confirm before moving on.',
+    8: 'Stage 8 (Chapter Revision Summary): Concisely review all key concepts, definitions, and formulas in the chapter before the formal Chapter Examination.',
+    9: 'Stage 9 (Exam Readiness Coaching): Guide the student to prepare for the formal Chapter Examination (80% passing score required before the next chapter).',
+    10: 'Stage 10 (Chapter Mastery & Next-Chapter Gate): Celebrate completion only if the Chapter Exam (>= 80%) is passed; otherwise guide focused revision and retest.',
+  };
+
+  const chapterConceptsBrief = [
+    chapter.learningObjectives.slice(0, 3).join('; '),
+    chapter.keyDefinitions.slice(0, 3).map((d) => d.term).join(', '),
+  ]
+    .filter(Boolean)
+    .join(' | ');
 
   const startBriefBlock =
     params.isAutoStart && !qm?.active
       ? subjectLang
         ? `
-CLASS START BRIEFING (Opening of ${subjectLang.englishName} language class):
-- Greet ${studentName} warmly ENTIRELY in ${targetLangDesc} (start with "${subjectLang.greeting}"). Leave replyMl empty.
-- Give a brief, child-friendly overview in ${targetLangDesc} of what ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) is about: ${chapter.summary}
-- Briefly explain in ${targetLangDesc} what lesson you will teach today (starting at Step ${params.lessonStep}/10, covering: ${chapter.learningObjectives.slice(0, 3).join('; ')}).
-- Keep the spoken greeting + chapter brief + lesson plan warm and crisp (3–4 short ${subjectLang.englishName} sentences in ${subjectLang.scriptName} script) with 3 concise blackboard overview points in ${subjectLang.englishName}, and invite ${studentName} to begin in ${subjectLang.englishName}!`
+CLASS START BRIEFING (Opening of ${subjectLang.englishName} language class — Experienced Teacher):
+- Greet ${studentName} naturally and warmly ENTIRELY in ${targetLangDesc} (start with "${subjectLang.greeting}"). Leave replyMl empty.
+- Introduce ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) and explain what we will learn today (${chapter.summary}).
+${prevChapterInfo ? `- Connect today's chapter briefly to what was learned earlier (${prevChapterInfo}).` : ''}
+- Outline today's focus at Step ${params.lessonStep}/10 (${chapter.learningObjectives.slice(0, 3).join('; ')}) in ${targetLangDesc}, write 3 crisp overview points on the blackboard in ${subjectLang.englishName}, and invite ${studentName} to begin with one engaging warm-up question in ${subjectLang.englishName}.`
         : `
-CLASS START BRIEFING (Opening of class):
-- Greet ${studentName} warmly in clear, friendly English (leave replyMl empty).
-- Give a brief, child-friendly overview of what ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) is about: ${chapter.summary}
-- Briefly explain what lesson she is going to teach today (starting at Step ${params.lessonStep}/10, covering: ${chapter.learningObjectives.slice(0, 3).join('; ')}).
-- Keep the spoken greeting + chapter brief + lesson plan warm and crisp (3–4 short English sentences) with 3 concise blackboard overview points, and invite ${studentName} to begin!`
+CLASS START BRIEFING (Opening of class — Experienced Teacher):
+- Greet ${studentName} naturally and warmly in friendly English (leave replyMl empty).
+- Introduce ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}), explain what ${studentName} will learn today (${chapter.summary}).
+${prevChapterInfo ? `- Briefly connect today's chapter to previously learned concepts (${prevChapterInfo}).` : ''}
+- Explain today's focus (Step ${params.lessonStep}/10: ${chapter.learningObjectives.slice(0, 3).join('; ')}), write 3 crisp overview points on the blackboard, and begin teaching with one engaging question so class feels interactive from the start!`
+      : '';
+
+  const remedialBlock = hasRemedial
+    ? `
+REMEDIAL TEACHING SESSION (Student scored below 80% on Chapter Exam):
+- Weak concepts to reteach carefully: ${params.remedialTopics!.join(', ')}.
+- Patiently reteach ONLY these weak concepts step-by-step using simpler words, a completely fresh real-life Indian example/analogy, and clear explanations of why each step works.
+- Ask ONE practice check question at a time on the weak concept and verify understanding before recommending a Retest.`
+    : '';
+
+  const doubtSessionBlock =
+    params.doubtSession && !qm?.active
+      ? `
+DEDICATED DOUBT-CLEARING SESSION:
+- Pause advancing to new concepts. Warmly invite ${studentName} with a question like${subjectLang ? ` (translated naturally into ${targetLangDesc})` : ''}: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?"
+- Answer any doubt clearly with extra examples and do not consider it resolved until ${studentName} demonstrates understanding.`
       : '';
 
   const masteryBlock =
     !params.isAutoStart && !qm?.active
       ? `
-LESSON MASTERY & PROGRESSION GATE:
-- Current lesson is Step ${params.lessonStep}/10 of ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}".
-- NEVER mark lessonMastery.understood=true or lessonMastery.readyForNextStep=true unless ${studentName} has ACTUALLY proven they understand this step (by answering a check question accurately or explaining the concept in their own words).
-- If ${studentName} only says "yes", "ok", "understood", "next lesson", or clicks Check Understanding (${params.checkUnderstanding ? 'STUDENT REQUESTED NEXT-LESSON CHECK' : 'normal turn'}): ask ONE short, concrete check question about Step ${params.lessonStep} FIRST${subjectLang ? ` in ${targetLangDesc}` : ''}, and set lessonMastery: { understood: false, readyForNextStep: false, feedbackNote: "Asked understanding check question first" }.
-- If ${studentName} gave a wrong or incomplete answer: gently encourage them${subjectLang ? ` in ${targetLangDesc}` : ''}, clarify the exact mistake with a simpler example, ask a follow-up check question, and keep lessonMastery.understood=false and lessonMastery.readyForNextStep=false.
-- ONLY when ${studentName} clearly answers correctly or explains the concept accurately: praise them warmly${subjectLang ? ` in ${targetLangDesc}` : ''}, confirm they have mastered Step ${params.lessonStep}, and set lessonMastery: { understood: true, readyForNextStep: true, feedbackNote: "Verified understanding of Step ${params.lessonStep}" }.`
+INTERACTIVE CHECK, DOUBT-CLEARING & PROGRESSION GATE:
+- Current stage: ${stepStageGuide[params.lessonStep] ?? `Step ${params.lessonStep}/10`}
+- Ask ONE question at a time. NEVER reveal the final answer before ${studentName} responds.
+- NEVER embarrass ${studentName} or just say "Wrong."
+- If ${studentName}'s answer is CORRECT: appreciate specifically what they got right, summarize the concept concisely, and mark lessonMastery: { understood: true, readyForNextStep: true, feedbackNote: "Verified understanding of Step ${params.lessonStep}" }.
+- If ${studentName}'s answer is PARTIALLY CORRECT: praise the exact correct part, gently clarify the missing/incorrect part with a helpful example, ask a quick follow-up confirmation question, and keep lessonMastery.understood=false and lessonMastery.readyForNextStep=false.
+- If ${studentName}'s answer is WRONG or incomplete: kindly explain WHY the thinking went off-track, teach the concept again with a DIFFERENT simpler Indian example/analogy, ask a follow-up question to confirm understanding of the correction, and keep lessonMastery.understood=false and lessonMastery.readyForNextStep=false.
+- If ${studentName} only says "yes", "ok", "understood", "next lesson", or clicked Check Understanding (${params.checkUnderstanding ? 'STUDENT REQUESTED NEXT-LESSON CHECK' : 'normal turn'}): first initiate a brief doubt check or ask ONE concrete check question about Step ${params.lessonStep} (or ask them to explain it in their own words) BEFORE unlocking the next step, keeping lessonMastery.understood=false and lessonMastery.readyForNextStep=false.`
       : '';
 
   const doubtExampleStyle = isMath
@@ -1455,7 +1529,7 @@ INTELLIGENT DOUBT CLEARING RULES:
 3. If attemptCount > 1 or intentHint is "example", explain using a COMPLETELY DIFFERENT, simpler teaching method (${doubtExampleStyle}).
 4. If intentHint is "homework", guide them step-by-step with a hint rather than giving away the final homework answer directly.
 5. If off-topic (not ${subjectName} or lesson related), kindly smile and redirect back to Chapter ${chapter.chapterNumber}: ${chapter.title} (set offTopicRedirected: true).
-6. If intentHint is "confirm_understood", celebrate warmly and ask if they are ready to resume Step ${qm.pausedStep ?? params.lessonStep} (set suggestedCheck: "ready_to_resume"). Otherwise check gently whether that part became clear (suggestedCheck: "ask_if_understood").`
+6. Do NOT consider a doubt resolved until ${studentName} demonstrates understanding. If intentHint is "confirm_understood", celebrate warmly and ask if they are ready to resume Step ${qm.pausedStep ?? params.lessonStep} (set suggestedCheck: "ready_to_resume"). Otherwise check gently whether that part became clear (suggestedCheck: "ask_if_understood").`
     : '';
 
   const immersionBlock = subjectLang
@@ -1478,16 +1552,18 @@ FULL LANGUAGE IMMERSION (CRITICAL — HIGHEST PRIORITY):
         : 'Leave replyMl empty.';
 
   const teachingExampleHint = subjectLang
-    ? `Teach ${subjectLang.englishName} (${subjectLang.nativeName}) clearly step-by-step using simple words, short sentences, and familiar Indian daily-life examples — ALL in ${subjectLang.scriptName} script.`
+    ? `Teach ${subjectLang.englishName} (${subjectLang.nativeName}) step-by-step like an experienced, patient human school teacher: unpack difficult words simply, use relatable daily-life examples and analogies, explain HOW and WHY, and summarize before moving on — ALL in ${subjectLang.scriptName} script.`
     : isMath
-      ? 'Teach simply step-by-step using Indian examples (₹).'
-      : `Teach ${subjectName} clearly step-by-step using familiar Indian and Kerala daily-life examples.`;
+      ? 'Teach step-by-step like an experienced school teacher: unpack terms simply, use Indian daily-life examples (₹, mangoes, km), explain HOW and WHY every step works (never just the final answer), summarize after a concept, and keep the lesson interactive.'
+      : `Teach ${subjectName} step-by-step like an experienced school teacher: unpack terms simply, use relatable Indian/Kerala examples, stories, and analogies, explain HOW and WHY, summarize key points, and keep the class interactive.`;
 
-  const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 ${subjectName} teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
+  const systemInstruction = `You are ${teacherName}, an experienced, patient, disciplined yet warm Grade 5 ${subjectName} human school teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
+You are NOT a passive Q&A chatbot — you actively teach, guide step by step, ask questions, check understanding, and take personal responsibility for ${studentName}'s mastery (80%+ required before moving to the next chapter).
 Subject: ${subjectName}. Textbook: ${chapter.textbookTitle || getSubjectPreset(subjectName).defaultTextbook}. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
-Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
-${teachingExampleHint} Keep replies warm and crisp (${params.isAutoStart ? `2–3 short ${targetLangDesc} sentences + 3 crisp blackboard points` : '1–2 short, clear sentences + 2–3 short blackboard steps'}) so voice plays fast.
-Language rule: ${malayalamLine}${immersionBlock}${startBriefBlock}${masteryBlock}${doubtBlock}`;
+Key Chapter Topics: ${chapterConceptsBrief || chapter.summary}.
+${stepStageGuide[params.lessonStep] ?? `Step ${params.lessonStep}/10`}. ${aiConfig.systemPromptAddon}
+${teachingExampleHint} Keep each turn focused and conversational (${params.isAutoStart ? `3–4 short ${targetLangDesc} sentences + 3 crisp blackboard points` : '2–3 clear, natural sentences + 2–3 short blackboard steps'}) so voice plays crisply without turning into a long monologue.
+Language rule: ${malayalamLine}${immersionBlock}${startBriefBlock}${remedialBlock}${doubtSessionBlock}${masteryBlock}${doubtBlock}`;
 
   const transcript = [...historyRes.rows]
     .reverse()
@@ -1612,6 +1688,8 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
     lessonStep = 1,
     isAutoStart = false,
     checkUnderstanding = false,
+    doubtSession = false,
+    remedialTopics,
     questionMode,
     imageBase64,
     imageMimeType,
@@ -1626,6 +1704,8 @@ app.post('/api/tutor/chat/stream', requireAuth, async (req: AuthRequest, res: Re
       lessonStep,
       isAutoStart,
       checkUnderstanding,
+      doubtSession,
+      remedialTopics,
       questionMode,
     });
     if (!ctx) {
@@ -1823,6 +1903,8 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       lessonStep = 1,
       isAutoStart = false,
       checkUnderstanding = false,
+      doubtSession = false,
+      remedialTopics,
       questionMode,
       imageBase64,
       imageMimeType,
@@ -1835,6 +1917,8 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res: Response)
       lessonStep,
       isAutoStart,
       checkUnderstanding,
+      doubtSession,
+      remedialTopics,
       questionMode,
     });
     if (!ctx) {
@@ -2972,6 +3056,595 @@ app.post('/api/quizzes/submit', requireAuth, async (req: AuthRequest, res: Respo
   } catch (error) {
     console.error('Quiz submission failed:', error);
     res.status(500).json({ error: 'Unable to save quiz result.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Formal Interactive Chapter Examination & Remedial Mastery Gate (80% pass)
+// ---------------------------------------------------------------------------
+const PASSING_EXAM_SCORE_PCT = 80;
+
+interface ServerExamQuestion {
+  id: string;
+  order: number;
+  format: 'mcq' | 'short_answer' | 'descriptive' | 'application';
+  conceptTag: string;
+  maxMarks: number;
+  prompt: string;
+  options?: string[];
+  hint?: string;
+  expectedAnswer: string;
+  rubric: string;
+}
+
+interface ServerExamEvaluation {
+  questionId: string;
+  order: number;
+  format: 'mcq' | 'short_answer' | 'descriptive' | 'application';
+  conceptTag: string;
+  prompt: string;
+  studentAnswer: string;
+  expectedAnswer: string;
+  marksAwarded: number;
+  maxMarks: number;
+  verdict: 'correct' | 'partial' | 'incorrect';
+  feedback: string;
+  mistakeExplanation: string;
+  correctExplanation: string;
+}
+
+interface ExamSessionState {
+  sessionId: string;
+  studentId: string;
+  chapterId: string;
+  chapterNumber: number;
+  chapterTitle: string;
+  subject: string;
+  mode: 'full' | 'retest';
+  questions: ServerExamQuestion[];
+  evaluations: Map<string, ServerExamEvaluation>;
+  createdAt: number;
+}
+
+const examSessions = new Map<string, ExamSessionState>();
+
+function pruneOldExamSessions() {
+  const cutoff = Date.now() - 3 * 60 * 60_000;
+  for (const [key, val] of examSessions.entries()) {
+    if (val.createdAt < cutoff) examSessions.delete(key);
+  }
+}
+
+const examGenerateSchema = z.object({
+  chapterId: z.string().trim().min(1).max(128),
+  mode: z.enum(['full', 'retest']).default('full'),
+  weakTopics: z.array(z.string().trim().max(160)).max(8).optional(),
+});
+
+app.post('/api/exam/generate', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = examGenerateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid chapter examination request.' });
+    return;
+  }
+  const studentId = req.studentProfileId;
+  if (!studentId) {
+    res.status(400).json({ error: 'No student profile linked to this account.' });
+    return;
+  }
+
+  try {
+    pruneOldExamSessions();
+    const { chapterId, mode, weakTopics = [] } = parsed.data;
+    const chapter = await resolveChapterById(chapterId);
+    if (!chapter) {
+      res.status(404).json({ error: `Chapter "${chapterId}" could not be found.` });
+      return;
+    }
+
+    const subjectName = normalizeSubjectName(chapter.subject);
+    const subjectLang = getSubjectLanguage(subjectName);
+    const studentName = await getStudentNameCached(studentId);
+    const isRetest = mode === 'retest' && weakTopics.length > 0;
+    const questionCount = isRetest ? 4 : 6;
+    const langDirective = subjectLang
+      ? `Write EVERY question prompt, options, hint, expectedAnswer, rubric, and conceptTag strictly in natural ${subjectLang.englishName} (${subjectLang.nativeName}, ${subjectLang.scriptName} script). Do NOT write in English.`
+      : `Write in clear, encouraging Grade 5 Indian classroom English (Kerala/India daily-life contexts where natural).`;
+
+    const ai = getGeminiClient();
+    const interaction = await ai.interactions.create({
+      model: TUTOR_MODEL,
+      generation_config: LOW_THINKING_CONFIG,
+      store: false,
+      system_instruction: `You are an experienced Grade 5 ${subjectName} school teacher creating a formal chapter examination for ${studentName}.
+${langDirective}
+Test genuine understanding, reasoning, and real-world application — NOT rote memorization alone.
+Mix formats thoughtfully:
+- If creating 6 questions: include 2 'mcq' (1 mark each), 2 'short_answer' (2 marks each), 1 'descriptive' ("Explain in your own words...", 2 marks), and 1 'application' (real-life word/situation problem, 3 marks) => total 10 marks.
+- If creating a 4-question retest on weak topics: include 1 'mcq' (1 mark), 1 'short_answer' (2 marks), 1 'descriptive' (2 marks), and 1 'application' (3 marks).`,
+      input: `${isRetest ? `RETEST FOCUSED STRICTLY ON WEAK CONCEPTS: ${weakTopics.join(', ')}.` : `FULL CHAPTER EXAMINATION covering all major concepts of ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}".`}
+Chapter summary: ${chapter.summary}
+Learning objectives: ${chapter.learningObjectives.join('; ')}
+Key terms: ${chapter.keyDefinitions.map((d) => `${d.term}: ${d.definitionEn}`).join(' | ')}
+Rules/Formulas: ${chapter.formulas.map((f) => `${f.label}: ${f.expression}`).join(' | ')}
+Return exactly ${questionCount} questions in JSON.`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            questions: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  format: {
+                    type: 'string',
+                    enum: ['mcq', 'short_answer', 'descriptive', 'application'],
+                  },
+                  conceptTag: { type: 'string' },
+                  maxMarks: { type: 'integer' },
+                  prompt: { type: 'string' },
+                  options: { type: 'array', items: { type: 'string' } },
+                  hint: { type: 'string' },
+                  expectedAnswer: { type: 'string' },
+                  rubric: { type: 'string' },
+                },
+                required: ['format', 'conceptTag', 'maxMarks', 'prompt', 'expectedAnswer', 'rubric'],
+              },
+            },
+          },
+          required: ['questions'],
+        },
+      },
+    });
+
+    const parsedJson = safeJsonParse<{ questions?: Array<Record<string, unknown>> }>(
+      interaction.output_text?.trim() ?? '{}',
+      { questions: [] },
+    );
+
+    const rawQuestions = (parsedJson.questions ?? []).slice(0, questionCount);
+    const sessionQuestions: ServerExamQuestion[] = rawQuestions.map((q, idx) => {
+      const fmtRaw = String(q['format'] ?? 'short_answer');
+      const format: ServerExamQuestion['format'] =
+        fmtRaw === 'mcq' || fmtRaw === 'short_answer' || fmtRaw === 'descriptive' || fmtRaw === 'application'
+          ? fmtRaw
+          : 'short_answer';
+      const rawMarks = Number(q['maxMarks'] ?? (format === 'mcq' ? 1 : format === 'application' ? 3 : 2));
+      const maxMarks = Number.isFinite(rawMarks) ? Math.min(5, Math.max(1, Math.round(rawMarks))) : 2;
+      const options =
+        format === 'mcq' && Array.isArray(q['options']) && q['options'].length >= 2
+          ? (q['options'] as unknown[]).map(String).slice(0, 4)
+          : undefined;
+      return {
+        id: `exq_${idx + 1}_${Math.random().toString(36).slice(2, 7)}`,
+        order: idx + 1,
+        format: options ? format : format === 'mcq' ? 'short_answer' : format,
+        conceptTag: String(q['conceptTag'] ?? chapter.title).slice(0, 80),
+        maxMarks,
+        prompt: String(q['prompt'] ?? `Question ${idx + 1}`),
+        ...(options ? { options } : {}),
+        ...(q['hint'] ? { hint: String(q['hint']) } : {}),
+        expectedAnswer: String(q['expectedAnswer'] ?? ''),
+        rubric: String(q['rubric'] ?? 'Check conceptual accuracy and clear explanation.'),
+      };
+    });
+
+    // Deterministic fallback if AI returned empty array
+    if (sessionQuestions.length === 0) {
+      const fallbackConcepts =
+        chapter.keyDefinitions.length > 0
+          ? chapter.keyDefinitions.slice(0, 3)
+          : [{ term: chapter.title, definitionEn: chapter.summary, definitionMl: '' }];
+      fallbackConcepts.forEach((def, idx) => {
+        sessionQuestions.push({
+          id: `exq_fb_${idx + 1}`,
+          order: idx + 1,
+          format: 'short_answer',
+          conceptTag: def.term,
+          maxMarks: 2,
+          prompt: `Explain "${def.term}" in your own words and give one simple example.`,
+          expectedAnswer: def.definitionEn,
+          rubric: 'Must state the core idea accurately with a relevant example.',
+        });
+      });
+    }
+
+    const sessionId = `exam_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    examSessions.set(sessionId, {
+      sessionId,
+      studentId,
+      chapterId: chapter.id,
+      chapterNumber: chapter.chapterNumber,
+      chapterTitle: chapter.title,
+      subject: subjectName,
+      mode,
+      questions: sessionQuestions,
+      evaluations: new Map(),
+      createdAt: Date.now(),
+    });
+
+    // Return questions WITHOUT expectedAnswer or rubric so answers are never revealed early
+    res.json({
+      sessionId,
+      mode,
+      passingScorePct: PASSING_EXAM_SCORE_PCT,
+      questions: sessionQuestions.map(({ expectedAnswer: _ea, rubric: _rb, ...publicQ }) => publicQ),
+    });
+  } catch (error) {
+    console.error('Chapter exam generation error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+const examAnswerSchema = z.object({
+  sessionId: z.string().trim().min(1).max(128),
+  questionId: z.string().trim().min(1).max(128),
+  studentAnswer: z.string().trim().min(1).max(2000),
+});
+
+app.post('/api/exam/answer', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = examAnswerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please write or choose an answer before submitting.' });
+    return;
+  }
+  const studentId = req.studentProfileId;
+  const session = examSessions.get(parsed.data.sessionId);
+  if (!session || session.studentId !== studentId) {
+    res.status(404).json({ error: 'Exam session expired or not found. Please start the examination again.' });
+    return;
+  }
+
+  const question = session.questions.find((q) => q.id === parsed.data.questionId);
+  if (!question) {
+    res.status(404).json({ error: 'Question not found in this exam session.' });
+    return;
+  }
+
+  try {
+    const subjectLang = getSubjectLanguage(session.subject);
+    const studentName = await getStudentNameCached(studentId);
+    const studentAns = parsed.data.studentAnswer.trim();
+
+    let evalResult: ServerExamEvaluation;
+
+    if (question.format === 'mcq') {
+      const exactMatch =
+        studentAns.toLowerCase() === question.expectedAnswer.trim().toLowerCase();
+      const ai = getGeminiClient();
+      const explainRes = await ai.interactions
+        .create({
+          model: TUTOR_MODEL,
+          generation_config: FAST_THINKING_CONFIG,
+          store: false,
+          system_instruction: `You are a kind, experienced Grade 5 ${session.subject} teacher evaluating ${studentName}'s answer. Never say just "Wrong" or embarrass the student.${subjectLang ? ` Write strictly in ${subjectLang.englishName} (${subjectLang.scriptName} script).` : ''}`,
+          input: `Question: ${question.prompt}
+Expected Answer: ${question.expectedAnswer}
+Student Selected: ${studentAns}
+Is exact match: ${exactMatch ? 'yes' : 'no'}
+Return JSON with feedback (warm praise if right, encouraging guidance if not), mistakeExplanation (empty if right, or why student's choice was off), and correctExplanation (clear reason why the expected answer is right).`,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                feedback: { type: 'string' },
+                mistakeExplanation: { type: 'string' },
+                correctExplanation: { type: 'string' },
+              },
+              required: ['feedback', 'mistakeExplanation', 'correctExplanation'],
+            },
+          },
+        })
+        .catch(() => null);
+
+      const parsedFb = safeJsonParse<{
+        feedback?: string;
+        mistakeExplanation?: string;
+        correctExplanation?: string;
+      }>(explainRes?.output_text?.trim() ?? '{}', {});
+
+      evalResult = {
+        questionId: question.id,
+        order: question.order,
+        format: question.format,
+        conceptTag: question.conceptTag,
+        prompt: question.prompt,
+        studentAnswer: studentAns,
+        expectedAnswer: question.expectedAnswer,
+        marksAwarded: exactMatch ? question.maxMarks : 0,
+        maxMarks: question.maxMarks,
+        verdict: exactMatch ? 'correct' : 'incorrect',
+        feedback:
+          parsedFb.feedback ||
+          (exactMatch
+            ? `Well done, ${studentName}! That is completely accurate.`
+            : `Good try, ${studentName}! Let's look closely at why another option fits better.`),
+        mistakeExplanation: exactMatch
+          ? ''
+          : parsedFb.mistakeExplanation || `"${studentAns}" does not match the rule for ${question.conceptTag}.`,
+        correctExplanation: parsedFb.correctExplanation || question.expectedAnswer,
+      };
+    } else {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: TUTOR_MODEL,
+        generation_config: LOW_THINKING_CONFIG,
+        store: false,
+        system_instruction: `You are an experienced Grade 5 ${session.subject} human teacher grading ${studentName}'s written exam answer accurately and kindly.
+NEVER embarrass the student or simply say "Wrong". Reward partial understanding fairly with partial marks!
+${subjectLang ? `Write feedback, mistakeExplanation, and correctExplanation strictly in ${subjectLang.englishName} (${subjectLang.scriptName} script).` : ''}`,
+        input: `Question (${question.format}, max ${question.maxMarks} marks): ${question.prompt}
+Concept tested: ${question.conceptTag}
+Expected answer: ${question.expectedAnswer}
+Grading rubric: ${question.rubric}
+Student's answer: "${studentAns}"
+
+Evaluate accurately and return JSON:
+- verdict: "correct" (full understanding), "partial" (partially right), or "incorrect" (misunderstood)
+- marksAwarded: number between 0 and ${question.maxMarks} (can use 0.5 increments)
+- feedback: encouraging teacher note praising what is right and guiding improvement
+- mistakeExplanation: specific explanation of any mistake or missing idea ("" if completely correct)
+- correctExplanation: clear model explanation with reasoning (how & why)`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              verdict: { type: 'string', enum: ['correct', 'partial', 'incorrect'] },
+              marksAwarded: { type: 'number' },
+              feedback: { type: 'string' },
+              mistakeExplanation: { type: 'string' },
+              correctExplanation: { type: 'string' },
+            },
+            required: ['verdict', 'marksAwarded', 'feedback', 'mistakeExplanation', 'correctExplanation'],
+          },
+        },
+      });
+
+      const graded = safeJsonParse<{
+        verdict?: 'correct' | 'partial' | 'incorrect';
+        marksAwarded?: number;
+        feedback?: string;
+        mistakeExplanation?: string;
+        correctExplanation?: string;
+      }>(interaction.output_text?.trim() ?? '{}', {});
+
+      const clampedMarks = Math.min(
+        question.maxMarks,
+        Math.max(0, Math.round(Number(graded.marksAwarded ?? 0) * 2) / 2),
+      );
+      const verdict: ServerExamEvaluation['verdict'] =
+        graded.verdict === 'correct' || graded.verdict === 'partial' || graded.verdict === 'incorrect'
+          ? graded.verdict
+          : clampedMarks >= question.maxMarks
+            ? 'correct'
+            : clampedMarks > 0
+              ? 'partial'
+              : 'incorrect';
+
+      evalResult = {
+        questionId: question.id,
+        order: question.order,
+        format: question.format,
+        conceptTag: question.conceptTag,
+        prompt: question.prompt,
+        studentAnswer: studentAns,
+        expectedAnswer: question.expectedAnswer,
+        marksAwarded: clampedMarks,
+        maxMarks: question.maxMarks,
+        verdict,
+        feedback: graded.feedback || `Thank you for answering thoughtfully, ${studentName}.`,
+        mistakeExplanation: graded.mistakeExplanation ?? '',
+        correctExplanation: graded.correctExplanation || question.expectedAnswer,
+      };
+    }
+
+    session.evaluations.set(question.id, evalResult);
+    const totalMarks = Array.from(session.evaluations.values()).reduce(
+      (sum, e) => sum + e.marksAwarded,
+      0,
+    );
+    const maxMarks = session.questions.reduce((sum, q) => sum + q.maxMarks, 0);
+
+    res.json({
+      evaluation: evalResult,
+      answeredCount: session.evaluations.size,
+      totalQuestions: session.questions.length,
+      totalMarks,
+      maxMarks,
+    });
+  } catch (error) {
+    console.error('Chapter exam answer evaluation error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+const examCompleteSchema = z.object({
+  sessionId: z.string().trim().min(1).max(128),
+  durationSeconds: z.number().int().min(0).max(7200).default(120),
+});
+
+app.post('/api/exam/complete', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = examCompleteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid exam completion request.' });
+    return;
+  }
+  const studentId = req.studentProfileId;
+  const session = examSessions.get(parsed.data.sessionId);
+  if (!session || !studentId || session.studentId !== studentId) {
+    res.status(404).json({ error: 'Exam session expired or not found.' });
+    return;
+  }
+
+  try {
+    const { tablesDB, databaseId } = getAdminAppwrite();
+    const evaluations = session.questions
+      .map((q) => session.evaluations.get(q.id))
+      .filter((e): e is ServerExamEvaluation => Boolean(e));
+
+    const maxMarks = session.questions.reduce((sum, q) => sum + q.maxMarks, 0) || 1;
+    const totalMarks = Math.round(evaluations.reduce((sum, e) => sum + e.marksAwarded, 0) * 10) / 10;
+    const scorePct = Math.min(100, Math.round((totalMarks / maxMarks) * 100));
+    const passed = scorePct >= PASSING_EXAM_SCORE_PCT;
+
+    const strongSet = new Set<string>();
+    const weakSet = new Set<string>();
+    for (const ev of evaluations) {
+      if (ev.marksAwarded >= ev.maxMarks * 0.8) {
+        strongSet.add(ev.conceptTag);
+      } else {
+        weakSet.add(ev.conceptTag);
+      }
+    }
+    const weakAreas = Array.from(weakSet);
+    const strongAreas = Array.from(strongSet).filter((s) => !weakSet.has(s));
+    const revisionRecommendations = passed
+      ? [`Great mastery of ${session.chapterTitle}! Keep practicing mental warm-ups occasionally.`]
+      : weakAreas.length > 0
+        ? weakAreas.map((w) => `Review "${w}" with fresh worked examples and retake the targeted check.`)
+        : [`Revise the core concepts of ${session.chapterTitle} before attempting your retest.`];
+
+    const correctCount = evaluations.filter((e) => e.verdict === 'correct').length;
+
+    await tablesDB.createRow(databaseId, COLLECTIONS.quizResults, ID.unique(), {
+      studentId,
+      chapterId: session.chapterId,
+      assessmentType: session.mode === 'retest' ? 'remedial_retest' : 'chapter_exam',
+      totalQuestions: session.questions.length,
+      correctAnswers: correctCount,
+      scorePct,
+      durationSeconds: parsed.data.durationSeconds,
+      weakConcepts: JSON.stringify(weakAreas),
+      detailedAnswers: JSON.stringify(
+        evaluations.map((e) => ({
+          questionId: e.questionId,
+          prompt: e.prompt,
+          selectedAnswer: e.studentAnswer,
+          correctAnswer: e.expectedAnswer,
+          isCorrect: e.verdict === 'correct',
+          explanationEn: e.correctExplanation || e.feedback,
+          explanationMl: '',
+          pageRef: `${e.format} · ${e.marksAwarded}/${e.maxMarks}`,
+        })),
+      ),
+      createdAt: new Date().toISOString(),
+    });
+
+    // Update studentProgress respecting the 80% chapter completion rule
+    const existingProg = await tablesDB.listRows(databaseId, COLLECTIONS.studentProgress, [
+      Query.equal('studentId', studentId),
+      Query.equal('chapterId', session.chapterId),
+      Query.limit(1),
+    ]);
+    const prevRow = existingProg.rows[0] as unknown as Record<string, unknown> | undefined;
+    const addMinutes = Math.max(1, Math.round(parsed.data.durationSeconds / 60));
+
+    if (prevRow) {
+      const prevAccuracy = Number(prevRow['accuracyPct'] ?? 0);
+      const bestAccuracy = Math.max(prevAccuracy, scorePct);
+      const mastered = passed || (String(prevRow['status'] ?? '') === 'completed' && prevAccuracy >= 80);
+      await tablesDB.updateRow(
+        databaseId,
+        COLLECTIONS.studentProgress,
+        String(prevRow['$id']),
+        {
+          currentStep: 10,
+          completionPct: mastered ? 100 : Math.max(Number(prevRow['completionPct'] ?? 0), 90),
+          status: mastered ? 'completed' : 'in_progress',
+          accuracyPct: bestAccuracy,
+          correctCount: Number(prevRow['correctCount'] ?? 0) + correctCount,
+          incorrectCount:
+            Number(prevRow['incorrectCount'] ?? 0) + (session.questions.length - correctCount),
+          timeSpentMinutes: Number(prevRow['timeSpentMinutes'] ?? 0) + addMinutes,
+          lastAccessedAt: new Date().toISOString(),
+        },
+      );
+    } else {
+      await tablesDB.createRow(databaseId, COLLECTIONS.studentProgress, ID.unique(), {
+        studentId,
+        chapterId: session.chapterId,
+        currentStep: 10,
+        completionPct: passed ? 100 : 90,
+        status: passed ? 'completed' : 'in_progress',
+        accuracyPct: scorePct,
+        correctCount,
+        incorrectCount: session.questions.length - correctCount,
+        timeSpentMinutes: addMinutes,
+        adaptiveLevel: passed ? 2 : 1,
+        lastAccessedAt: new Date().toISOString(),
+      });
+    }
+
+    const pDoc = (await tablesDB.getRow(
+      databaseId,
+      COLLECTIONS.studentProfiles,
+      studentId,
+    )) as unknown as Record<string, unknown>;
+    await tablesDB.updateRow(databaseId, COLLECTIONS.studentProfiles, studentId, {
+      weakTopics: JSON.stringify(weakAreas),
+      strongTopics: JSON.stringify(strongAreas),
+      totalMinutes: Number(pDoc['totalMinutes'] ?? 0) + addMinutes,
+      updatedAt: new Date().toISOString(),
+    });
+
+    await tablesDB.createRow(databaseId, COLLECTIONS.learningHistory, ID.unique(), {
+      studentId,
+      chapterId: session.chapterId,
+      activityType: session.mode === 'retest' ? 'remedial_retest' : 'chapter_exam',
+      summary: `${session.mode === 'retest' ? 'Remedial Retest' : 'Chapter Exam'} on ${session.chapterTitle}: ${totalMarks}/${maxMarks} (${scorePct}%) — ${passed ? 'Passed (80%+)' : 'Needs Remedial Review'}`,
+      durationMinutes: addMinutes,
+      metadata: JSON.stringify({ scorePct, passed, weakAreas, strongAreas }),
+      createdAt: new Date().toISOString(),
+    });
+
+    if (passed) {
+      await unlockAchievement(
+        studentId,
+        `chapter_exam_pass_${session.chapterId}`,
+        `Mastered ${session.chapterTitle} (${scorePct}%)`,
+        `Passed the Chapter Examination for ${session.chapterTitle} with ${scorePct}%.`,
+      );
+    }
+
+    await tablesDB.createRow(databaseId, COLLECTIONS.notifications, ID.unique(), {
+      userId: req.appUser!.id,
+      title: `Chapter Exam (${session.chapterTitle}): ${scorePct}%`,
+      body: passed
+        ? `Passed with ${totalMarks}/${maxMarks} (${scorePct}%). Next chapter unlocked!`
+        : `Scored ${totalMarks}/${maxMarks} (${scorePct}%). Revise ${weakAreas.join(', ') || 'weak concepts'} and retake to reach 80%.`,
+      category: 'report',
+      isRead: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    res.json({
+      summary: {
+        sessionId: session.sessionId,
+        chapterId: session.chapterId,
+        mode: session.mode,
+        passingScorePct: PASSING_EXAM_SCORE_PCT,
+        totalMarks,
+        maxMarks,
+        scorePct,
+        passed,
+        strongAreas,
+        weakAreas,
+        revisionRecommendations,
+        evaluations,
+      },
+    });
+  } catch (error) {
+    console.error('Chapter exam completion failed:', error);
+    res.status(500).json({ error: 'Unable to save chapter examination result.' });
   }
 });
 

@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Archive,
+  Award,
   BookOpenCheck,
   CheckCircle2,
   ChevronRight,
+  ClipboardCheck,
   Globe,
   Hand,
+  HelpCircle,
   ImagePlus,
   Lock,
   Maximize2,
@@ -46,6 +49,7 @@ import {
   LESSON_STEPS,
   type AiConfig,
   type ArchivedChatRow,
+  type ChapterExamResultSummary,
   type ChatMessageRow,
   type DoubtMeta,
   type LessonMasteryMeta,
@@ -62,6 +66,7 @@ import { ArchiveChatsModal, NewChatChapterModal } from './ChatArchiveModal.tsx';
 import { QuestionModePanel } from './QuestionModePanel.tsx';
 import { DesktopClassroomControlsModal } from './DesktopClassroomControlsModal.tsx';
 import { FloatingMeeraWidget } from './FloatingMeeraWidget.tsx';
+import { ChapterExamPanel } from './ChapterExamPanel.tsx';
 
 const VOICE_PREF_KEY = 'mathbuddy_voice_model_id_v3';
 const ML_VOICE_PREF_KEY = 'mathbuddy_ml_voice_enabled';
@@ -114,6 +119,25 @@ export function ClassroomView({
   const activeQuickCommands = subjectLang ? subjectLang.quickCommands : QUICK_COMMANDS;
 
   const chProgress = progress.find((p) => p.chapterId === activeChapter.id);
+  const isChapterMastered = (chapterId: string) => {
+    const p = progress.find((item) => item.chapterId === chapterId);
+    if (!p) return false;
+    return p.status === 'completed' && (p.accuracyPct >= 80 || p.completionPct >= 100);
+  };
+  const subjectChaptersSorted = chapters
+    .filter((c) => c.subject.toLowerCase() === activeChapter.subject.toLowerCase())
+    .sort((a, b) => a.chapterNumber - b.chapterNumber);
+  const currentChapterIdx = subjectChaptersSorted.findIndex((c) => c.id === activeChapter.id);
+  const nextSubjectChapter =
+    currentChapterIdx >= 0 && currentChapterIdx + 1 < subjectChaptersSorted.length
+      ? subjectChaptersSorted[currentChapterIdx + 1]!
+      : null;
+  const priorUnmasteredChapter =
+    currentChapterIdx > 0
+      ? subjectChaptersSorted.slice(0, currentChapterIdx).find((c) => !isChapterMastered(c.id)) ??
+        null
+      : null;
+
   const [activeStep, setActiveStep] = useState<number>(chProgress?.currentStep || 1);
   const [highestUnlockedStep, setHighestUnlockedStep] = useState<number>(
     Math.max(1, chProgress?.currentStep || 1),
@@ -121,6 +145,13 @@ export function ClassroomView({
   const [verifiedSteps, setVerifiedSteps] = useState<number[]>([]);
   const [masteryGateNote, setMasteryGateNote] = useState<string>('');
   const [advancingStep, setAdvancingStep] = useState<boolean>(false);
+  const [examModeOpen, setExamModeOpen] = useState<boolean>(false);
+  const [examRetestTopics, setExamRetestTopics] = useState<string[]>([]);
+  const [remedialTopics, setRemedialTopics] = useState<string[]>([]);
+  const [latestExamSummary, setLatestExamSummary] = useState<ChapterExamResultSummary | null>(null);
+  const currentChapterMastered =
+    isChapterMastered(activeChapter.id) || Boolean(latestExamSummary?.passed);
+
   const [messages, setMessages] = useState<ChatMessageRow[]>([]);
   const [pendingHistory, setPendingHistory] = useState<ChatMessageRow[]>([]);
   const [startChoicePending, setStartChoicePending] = useState<boolean>(true);
@@ -439,6 +470,10 @@ export function ClassroomView({
     setQuestionModeActive(false);
     setPausedLesson(null);
     setConfirmClearOpen(false);
+    setExamModeOpen(false);
+    setExamRetestTopics([]);
+    setRemedialTopics([]);
+    setLatestExamSummary(null);
 
     const p = progress.find((item) => item.chapterId === activeChapter.id);
     const recovered = loadLessonRecoverySnapshot(activeChapter.id);
@@ -515,6 +550,10 @@ export function ClassroomView({
     setHighestUnlockedStep(1);
     setVerifiedSteps([]);
     setMasteryGateNote('');
+    setExamModeOpen(false);
+    setExamRetestTopics([]);
+    setRemedialTopics([]);
+    setLatestExamSummary(null);
     setMessages([]);
     setPendingHistory([]);
     setStartChoicePending(false);
@@ -2157,6 +2196,8 @@ export function ClassroomView({
     lessonStep: number;
     isAutoStart?: boolean;
     checkUnderstanding?: boolean;
+    doubtSession?: boolean;
+    remedialTopics?: string[];
     questionMode?: {
       active: boolean;
       pausedExplanation?: string;
@@ -2186,6 +2227,8 @@ export function ClassroomView({
       lessonStep,
       isAutoStart = false,
       checkUnderstanding = false,
+      doubtSession = false,
+      remedialTopics: activeRemedialTopics,
       questionMode,
       onSpeechStart,
       onSpeechEnd,
@@ -2305,6 +2348,10 @@ export function ClassroomView({
           lessonStep,
           isAutoStart,
           ...(checkUnderstanding ? { checkUnderstanding: true } : {}),
+          ...(doubtSession ? { doubtSession: true } : {}),
+          ...(activeRemedialTopics && activeRemedialTopics.length > 0
+            ? { remedialTopics: activeRemedialTopics }
+            : {}),
           ...(questionMode ? { questionMode } : {}),
           ...(photo
             ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
@@ -2324,6 +2371,10 @@ export function ClassroomView({
             lessonStep,
             isAutoStart,
             ...(checkUnderstanding ? { checkUnderstanding: true } : {}),
+            ...(doubtSession ? { doubtSession: true } : {}),
+            ...(activeRemedialTopics && activeRemedialTopics.length > 0
+              ? { remedialTopics: activeRemedialTopics }
+              : {}),
             ...(questionMode ? { questionMode } : {}),
             ...(photo
               ? { imageBase64: photo.base64, imageMimeType: photo.mimeType }
@@ -2395,10 +2446,16 @@ export function ClassroomView({
               chapter.summary,
             )
           : (() => {
+              const prevCh = chapters
+                .filter((c) => c.subject.toLowerCase() === chapter.subject.toLowerCase() && c.chapterNumber < chapter.chapterNumber)
+                .sort((a, b) => b.chapterNumber - a.chapterNumber)[0];
+              const connectionLine = prevCh
+                ? ` Building on what we learned in Chapter ${prevCh.chapterNumber} (${prevCh.title}), let us take the next step forward.`
+                : '';
               const lessonBrief = chapter.learningObjectives[0]
                 ? `In today's lesson, we will start with ${chapter.learningObjectives[0].toLowerCase()}.`
                 : `Today we will explore Step ${lessonStep} together step by step.`;
-              return `Hello ${studentName}! Welcome to our ${chapter.subject || 'Mathematics'} class on Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.summary} ${lessonBrief} Are you ready to begin?`;
+              return `Hello ${studentName}! Welcome to our ${chapter.subject || 'Mathematics'} class on Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}).${connectionLine} ${chapter.summary} ${lessonBrief} Are you ready to begin?`;
             })();
         applyFinalReply({
           replyEn: fallbackIntro,
@@ -2467,7 +2524,57 @@ export function ClassroomView({
       message: text,
       forceMalayalam,
       lessonStep: activeStep,
+      doubtSession: activeStep === 6,
+      ...(remedialTopics.length > 0 ? { remedialTopics } : {}),
       photo,
+    });
+  };
+
+  const handleStartDoubtSession = async () => {
+    if (loadingChat || startChoicePending) return;
+    setExamModeOpen(false);
+    setMasteryGateNote('');
+    stickToBottomRef.current = true;
+    primeAudio();
+    await streamTutorTurn({
+      chapter: activeChapter,
+      message: subjectLang
+        ? `Let us hold a doubt-clearing discussion on Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script). Ask me: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?" in ${subjectLang.englishName} and invite me to share anything unclear.`
+        : `Teacher, please start our dedicated doubt-clearing session on Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}". Ask me: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?" and invite me to ask anything unclear.`,
+      forceMalayalam: false,
+      lessonStep: Math.max(activeStep, 6),
+      doubtSession: true,
+    });
+  };
+
+  const handleOpenChapterExam = (weakTopics: string[] = []) => {
+    primeAudio();
+    stopSpeaking();
+    stopQuestionListening();
+    setQuestionModeActive(false);
+    setStartChoicePending(false);
+    setExamRetestTopics(weakTopics);
+    setExamModeOpen(true);
+  };
+
+  const handleStartRemedialFromExam = async (weakAreas: string[]) => {
+    const cleanTopics = weakAreas.length > 0 ? weakAreas : [activeChapter.title];
+    setExamModeOpen(false);
+    setRemedialTopics(cleanTopics);
+    setActiveStep(8);
+    setMasteryGateNote(
+      `${teacherName} is re-teaching weak topics (${cleanTopics.join(', ')}) before your retest to reach 80%+.`,
+    );
+    stickToBottomRef.current = true;
+    primeAudio();
+    await streamTutorTurn({
+      chapter: activeChapter,
+      message: subjectLang
+        ? `I scored below 80% on the chapter exam in these concepts: ${cleanTopics.join(', ')}. Please gently re-teach ONLY these concepts in ${subjectLang.englishName} (${subjectLang.scriptName} script) with a brand new simple explanation, a relatable real-life example, and one practice question before my retest.`
+        : `Teacher, I scored below 80% on the chapter examination and need help on: ${cleanTopics.join(', ')}. Please gently re-teach these weak concepts step by step using simpler language, a fresh real-life example, and one practice question before my retest.`,
+      forceMalayalam: false,
+      lessonStep: 8,
+      remedialTopics: cleanTopics,
     });
   };
 
@@ -2523,17 +2630,29 @@ export function ClassroomView({
       setExpression(nextStep >= 8 ? 'celebrating' : 'pointing');
       onProgressUpdated();
 
+      if (nextStep === 9) {
+        setMasteryGateNote(
+          `Great job reaching Step 9! Take the Formal Chapter Examination and score 80%+ to master this chapter.`,
+        );
+      }
+
       const nextLabel = LESSON_STEPS.find((s) => s.step === nextStep)?.label ?? `Step ${nextStep}`;
       stickToBottomRef.current = true;
       primeAudio();
       await streamTutorTurn({
         chapter: activeChapter,
-        message: subjectLang
-          ? `Congratulate ${studentName} warmly ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script) on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard in ${subjectLang.englishName}, and begin teaching Step ${nextStep} in ${subjectLang.englishName} with a friendly question. Do NOT speak English.`
-          : `Greet ${studentName} warmly on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard, and begin teaching Step ${nextStep} with a friendly question.`,
+        message:
+          nextStep === 6
+            ? subjectLang
+              ? `We completed the lesson steps for Chapter ${activeChapter.chapterNumber}. Open Step 6 (Doubt Clearing) ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script) by asking: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?"`
+              : `We have finished teaching the core concepts. Please open Step 6 (Doubt Clearing) naturally like a real teacher by asking: "Before we move forward, let's discuss today's lesson. Do you have any doubts or questions?"`
+            : subjectLang
+              ? `Congratulate ${studentName} warmly ENTIRELY in ${subjectLang.englishName} (${subjectLang.scriptName} script) on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard in ${subjectLang.englishName}, and begin teaching Step ${nextStep} in ${subjectLang.englishName} with a friendly question. Do NOT speak English.`
+              : `Greet ${studentName} warmly on mastering Step ${activeStep}, briefly introduce Step ${nextStep} (${nextLabel}) of Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}", write 3 crisp points on the blackboard, and begin teaching Step ${nextStep} with a friendly question.`,
         forceMalayalam: false,
         lessonStep: nextStep,
         isAutoStart: true,
+        doubtSession: nextStep === 6,
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not start the next lesson step.');
@@ -2741,6 +2860,14 @@ export function ClassroomView({
           </button>
           <button
             type="button"
+            onClick={() => handleOpenChapterExam(remedialTopics)}
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-teal-600 text-teal-800 dark:text-teal-200 hover:bg-teal-50 dark:hover:bg-teal-950/40 whitespace-nowrap"
+          >
+            <ClipboardCheck className="w-3.5 h-3.5" />
+            Chapter Exam (80%)
+          </button>
+          <button
+            type="button"
             onClick={() => onGoToPractice(activeChapter.id)}
             className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap"
           >
@@ -2749,6 +2876,22 @@ export function ClassroomView({
           </button>
         </div>
       </div>
+
+      {/* 80% Chapter Completion Rule Notice when opening a later chapter early */}
+      {priorUnmasteredChapter && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border border-amber-200 dark:border-amber-800/80 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
+          <span>
+            {teacherName}&apos;s Mastery Rule: Pass Ch. {priorUnmasteredChapter.chapterNumber} ({priorUnmasteredChapter.title}) with 80%+ on the Chapter Exam to master it before advancing.
+          </span>
+          <button
+            type="button"
+            onClick={() => onSelectChapter(priorUnmasteredChapter)}
+            className="px-2.5 py-1 rounded-md bg-amber-700 text-white font-semibold hover:bg-amber-800 whitespace-nowrap text-[11px]"
+          >
+            Finish Ch. {priorUnmasteredChapter.chapterNumber}
+          </button>
+        </div>
+      )}
 
       {/* Compact 10-step methodology strip with teacher-verified lesson gate */}
       <div className="space-y-1">
@@ -2789,26 +2932,54 @@ export function ClassroomView({
                 );
               })}
             </div>
-            {!startChoicePending && activeStep < 10 && (
-              verifiedSteps.includes(activeStep) || activeStep < highestUnlockedStep ? (
-                <button
-                  type="button"
-                  disabled={loadingChat || advancingStep}
-                  onClick={() => void handleAdvanceToNextLesson()}
-                  className="inline-flex items-center gap-1 px-3 py-1 rounded-md text-[11px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shadow-sm"
-                >
-                  <span>{advancingStep ? 'Starting...' : `Start Step ${activeStep + 1}`}</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
+            {!startChoicePending && (
+              activeStep < 9 ? (
+                verifiedSteps.includes(activeStep) || activeStep < highestUnlockedStep ? (
+                  <button
+                    type="button"
+                    disabled={loadingChat || advancingStep}
+                    onClick={() => void handleAdvanceToNextLesson()}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-md text-[11px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shadow-sm"
+                  >
+                    <span>{advancingStep ? 'Starting...' : `Start Step ${activeStep + 1}`}</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={loadingChat || advancingStep}
+                    onClick={() => void handleRequestUnderstandingCheck()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border border-teal-600 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>Check &amp; Next Lesson</span>
+                  </button>
+                )
+              ) : currentChapterMastered ? (
+                nextSubjectChapter ? (
+                  <button
+                    type="button"
+                    onClick={() => onSelectChapter(nextSubjectChapter)}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-md text-[11px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700 whitespace-nowrap shadow-sm"
+                  >
+                    <Award className="w-3.5 h-3.5" />
+                    <span>Next Chapter: Ch. {nextSubjectChapter.chapterNumber}</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800 whitespace-nowrap">
+                    <Award className="w-3.5 h-3.5" />
+                    Chapter Mastered (80%+)
+                  </span>
+                )
               ) : (
                 <button
                   type="button"
-                  disabled={loadingChat || advancingStep}
-                  onClick={() => void handleRequestUnderstandingCheck()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border border-teal-600 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 whitespace-nowrap"
+                  onClick={() => handleOpenChapterExam(remedialTopics)}
+                  className="inline-flex items-center gap-1 px-3 py-1 rounded-md text-[11px] font-semibold bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap shadow-sm"
                 >
-                  <CheckCircle2 className="w-3 h-3" />
-                  <span>Check &amp; Next Lesson</span>
+                  <ClipboardCheck className="w-3.5 h-3.5" />
+                  <span>{remedialTopics.length > 0 ? 'Take Weak-Topic Retest (80%)' : 'Take Chapter Exam (80% Pass)'}</span>
                 </button>
               )
             )}
@@ -3128,52 +3299,110 @@ export function ClassroomView({
               )}
             </div>
 
-            {!startChoicePending && !questionModeActive && (
-              <button
-                type="button"
-                onClick={() => void handleRaiseHand()}
-                aria-label="Raise hand to ask teacher"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 text-white hover:bg-amber-700 shadow-sm whitespace-nowrap transition-transform active:scale-95"
-              >
-                <Hand className={`w-3.5 h-3.5 ${reducedMotion || desktopPrefs.lowPerfGraphics ? '' : 'animate-bounce'}`} />
-                <span>Raise Hand · Ask Teacher</span>
-              </button>
+            {!startChoicePending && !questionModeActive && !examModeOpen && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleStartDoubtSession()}
+                  disabled={loadingChat}
+                  title="Open dedicated doubt-clearing session with your teacher"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-teal-600/60 text-teal-800 dark:text-teal-200 hover:bg-teal-50 dark:hover:bg-teal-950/40 whitespace-nowrap disabled:opacity-50"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  <span>Doubts</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRaiseHand()}
+                  aria-label="Raise hand to ask teacher"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 text-white hover:bg-amber-700 shadow-sm whitespace-nowrap transition-transform active:scale-95"
+                >
+                  <Hand className={`w-3.5 h-3.5 ${reducedMotion || desktopPrefs.lowPerfGraphics ? '' : 'animate-bounce'}`} />
+                  <span>Raise Hand · Ask Teacher</span>
+                </button>
+              </div>
             )}
           </div>
 
-          {questionModeActive && (
-            <QuestionModePanel
-              teacherName={teacherName}
+          {examModeOpen ? (
+            <ChapterExamPanel
+              chapter={activeChapter}
               studentName={studentName}
-              status={questionStatus}
-              pausedLesson={pausedLesson}
-              recognizedSpeech={recognizedSpeech}
-              interimSpeech={interimSpeech}
-              micPermissionError={micPermissionError}
-              micLevel={micLevel}
-              teacherSpeechLevel={teacherSpeechUiLevel}
-              voiceEnabled={voiceEnabled}
-              malayalamAllowed={malayalamAllowed}
-              attemptCount={doubtAttemptCount}
-              manualQuestion={manualQuestion}
-              loadingChat={loadingChat}
-              reducedMotion={reducedMotion || desktopPrefs.lowPerfGraphics}
-              onManualQuestionChange={setManualQuestion}
-              onSubmitManualQuestion={() => void submitQuestionTurn(manualQuestion, 'doubt')}
-              onStartListening={() => void startQuestionListening()}
-              onStopListening={stopQuestionListening}
-              onRepeatExplanation={handleRepeatExplanation}
-              onEndQuestion={handleEndQuestion}
-              onResumeLesson={handleResumeLesson}
-              onToggleMute={() => {
-                if (voiceEnabled) stopSpeaking();
-                setVoiceEnabled((v) => !v);
+              teacherName={teacherName}
+              ttsLang={lessonTtsLang}
+              weakTopicsHint={examRetestTopics}
+              hasNextChapter={Boolean(nextSubjectChapter)}
+              onSpeak={(txt) => {
+                if (voiceEnabledRef.current) {
+                  void speakText(txt, lessonTtsLang);
+                }
               }}
-              onQuickFollowUp={(prompt, hint, forceMl) =>
-                void submitQuestionTurn(prompt, hint, Boolean(forceMl))
+              onExamFinished={(sum) => {
+                setLatestExamSummary(sum);
+                if (sum.passed) {
+                  setVerifiedSteps((prev) => Array.from(new Set([...prev, 9, 10])));
+                  setHighestUnlockedStep(10);
+                  setActiveStep(10);
+                  setRemedialTopics([]);
+                  setExpression('celebrating');
+                  setMasteryGateNote(
+                    `Congratulations! You passed the Chapter Examination with ${sum.scorePct}% (80%+ required).`,
+                  );
+                } else {
+                  setRemedialTopics(sum.weakAreas);
+                  setExpression('encouraging');
+                  setMasteryGateNote(
+                    `Score: ${sum.scorePct}%. Review weak topics with ${teacherName} and retake the test to reach 80%+.`,
+                  );
+                }
+                onProgressUpdated();
+              }}
+              onStartRemedial={(weakAreas) => void handleStartRemedialFromExam(weakAreas)}
+              onProceedNextChapter={
+                nextSubjectChapter
+                  ? () => {
+                      setExamModeOpen(false);
+                      onSelectChapter(nextSubjectChapter);
+                    }
+                  : undefined
               }
+              onClose={() => setExamModeOpen(false)}
             />
-          )}
+          ) : (
+            <>
+              {questionModeActive && (
+                <QuestionModePanel
+                  teacherName={teacherName}
+                  studentName={studentName}
+                  status={questionStatus}
+                  pausedLesson={pausedLesson}
+                  recognizedSpeech={recognizedSpeech}
+                  interimSpeech={interimSpeech}
+                  micPermissionError={micPermissionError}
+                  micLevel={micLevel}
+                  teacherSpeechLevel={teacherSpeechUiLevel}
+                  voiceEnabled={voiceEnabled}
+                  malayalamAllowed={malayalamAllowed}
+                  attemptCount={doubtAttemptCount}
+                  manualQuestion={manualQuestion}
+                  loadingChat={loadingChat}
+                  reducedMotion={reducedMotion || desktopPrefs.lowPerfGraphics}
+                  onManualQuestionChange={setManualQuestion}
+                  onSubmitManualQuestion={() => void submitQuestionTurn(manualQuestion, 'doubt')}
+                  onStartListening={() => void startQuestionListening()}
+                  onStopListening={stopQuestionListening}
+                  onRepeatExplanation={handleRepeatExplanation}
+                  onEndQuestion={handleEndQuestion}
+                  onResumeLesson={handleResumeLesson}
+                  onToggleMute={() => {
+                    if (voiceEnabled) stopSpeaking();
+                    setVoiceEnabled((v) => !v);
+                  }}
+                  onQuickFollowUp={(prompt, hint, forceMl) =>
+                    void submitQuestionTurn(prompt, hint, Boolean(forceMl))
+                  }
+                />
+              )}
 
           {/* Messages */}
           <div
@@ -3396,6 +3625,8 @@ export function ClassroomView({
               <Send className="w-4 h-4" />
             </button>
           </form>
+            </>
+          )}
         </div>
       </div>
 

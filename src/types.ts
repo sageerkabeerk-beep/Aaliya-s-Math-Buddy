@@ -275,6 +275,50 @@ export interface LessonMasteryMeta {
   feedbackNote: string;
 }
 
+export type ExamQuestionFormat = 'mcq' | 'short_answer' | 'descriptive' | 'application';
+
+export interface ChapterExamQuestion {
+  id: string;
+  order: number;
+  format: ExamQuestionFormat;
+  conceptTag: string;
+  maxMarks: number;
+  prompt: string;
+  options?: string[];
+  hint?: string;
+}
+
+export interface ChapterExamEvaluation {
+  questionId: string;
+  order: number;
+  format: ExamQuestionFormat;
+  conceptTag: string;
+  prompt: string;
+  studentAnswer: string;
+  expectedAnswer: string;
+  marksAwarded: number;
+  maxMarks: number;
+  verdict: 'correct' | 'partial' | 'incorrect';
+  feedback: string;
+  mistakeExplanation: string;
+  correctExplanation: string;
+}
+
+export interface ChapterExamResultSummary {
+  sessionId: string;
+  chapterId: string;
+  mode: 'full' | 'retest';
+  passingScorePct: number;
+  totalMarks: number;
+  maxMarks: number;
+  scorePct: number;
+  passed: boolean;
+  strongAreas: string[];
+  weakAreas: string[];
+  revisionRecommendations: string[];
+  evaluations: ChapterExamEvaluation[];
+}
+
 export interface DoubtAnalyticsSummary {
   questionsAsked: number;
   doubtsResolved: number;
@@ -299,16 +343,16 @@ export interface TextbookUploadRow {
 }
 
 export const LESSON_STEPS = [
-  { step: 1, label: 'Introduction' },
-  { step: 2, label: 'Concept' },
-  { step: 3, label: 'Visual Learning' },
-  { step: 4, label: 'Teacher Demo' },
-  { step: 5, label: 'Participation' },
-  { step: 6, label: 'Guided Hints' },
-  { step: 7, label: 'Practice' },
-  { step: 8, label: 'Check' },
-  { step: 9, label: 'Revision' },
-  { step: 10, label: 'Homework' },
+  { step: 1, label: 'Class Opening' },
+  { step: 2, label: 'Concept Lesson' },
+  { step: 3, label: 'Examples & Analogy' },
+  { step: 4, label: 'Worked Demo' },
+  { step: 5, label: 'Interactive Q&A' },
+  { step: 6, label: 'Doubt Clearing' },
+  { step: 7, label: 'Check Round' },
+  { step: 8, label: 'Revision' },
+  { step: 9, label: 'Chapter Exam' },
+  { step: 10, label: 'Mastery (80%+)' },
 ] as const;
 
 export const GENERATED_IMAGES = {
