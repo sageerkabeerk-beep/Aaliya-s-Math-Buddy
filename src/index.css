@@ -98,33 +98,6 @@ h1, h2, h3, .font-display {
   animation: streak-pop 0.48s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.flashcard-scene {
-  perspective: 1200px;
-}
-
-.flashcard-inner {
-  position: relative;
-  width: 100%;
-  display: grid;
-  transform-style: preserve-3d;
-  transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.flashcard-inner.is-flipped {
-  transform: rotateY(180deg);
-}
-
-.flashcard-face {
-  grid-area: 1 / 1;
-  width: 100%;
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-}
-
-.flashcard-back {
-  transform: rotateY(180deg);
-}
-
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, ExternalLink, FileUp, Layers, Pencil, PlayCircle, Plus, Search } from 'lucide-react';
+import { BookOpen, ExternalLink, FileUp, Pencil, Plus, Search, Sparkles } from 'lucide-react';
 import { authFetch, isAppwriteClientConfigured, uploadTextbookFileDirect } from '../lib/appwrite.ts';
 import {
   collectSubjects,
@@ -22,8 +22,7 @@ import {
   type TextbookUploadRow,
 } from '../types.ts';
 import { ChapterEditorModal } from './ChapterEditorModal.tsx';
-import { FlashcardsPanel } from './FlashcardsPanel.tsx';
-import { VideoLessonPlayer } from './VideoLessonPlayer.tsx';
+import { QuickStudyKit } from './QuickStudyKit.tsx';
 
 interface TextbookViewProps {
   chapters: TextbookChapter[];
@@ -54,8 +53,7 @@ export function TextbookView({
   const [bucketId, setBucketId] = useState('textbooks');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingChapter, setEditingChapter] = useState<TextbookChapter | null>(null);
-  const [showFlashcards, setShowFlashcards] = useState(false);
-  const [showVideoLesson, setShowVideoLesson] = useState(false);
+  const [showStudyKit, setShowStudyKit] = useState(false);
 
   const isAdmin = user?.role === 'super_admin' || user?.role === 'admin';
 
@@ -100,8 +98,7 @@ export function TextbookView({
   }, [selectedSubject, chapters.length]);
 
   useEffect(() => {
-    setShowFlashcards(false);
-    setShowVideoLesson(false);
+    setShowStudyKit(false);
   }, [selected?.id]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -356,46 +353,15 @@ export function TextbookView({
                   )}
                   <button
                     type="button"
-                    onClick={() => {
-                      setShowVideoLesson((v) => {
-                        const next = !v;
-                        if (next) setShowFlashcards(false);
-                        return next;
-                      });
-                    }}
+                    onClick={() => setShowStudyKit((v) => !v)}
                     className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                      showVideoLesson
-                        ? 'border-teal-700 bg-teal-800 text-white hover:bg-teal-900'
-                        : 'border-teal-300 dark:border-teal-700/70 text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 hover:bg-teal-100 dark:hover:bg-teal-900/40'
-                    }`}
-                  >
-                    <PlayCircle className="w-4 h-4" />
-                    {showVideoLesson ? 'Hide Video' : 'Video Lesson'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowFlashcards((v) => {
-                        const next = !v;
-                        if (next) setShowVideoLesson(false);
-                        return next;
-                      });
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                      showFlashcards
+                      showStudyKit
                         ? 'border-amber-600 bg-amber-600 text-white hover:bg-amber-700'
                         : 'border-amber-300 dark:border-amber-700/70 text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-900/40'
                     }`}
                   >
-                    <Layers className="w-4 h-4" />
-                    {showFlashcards ? 'Hide Flashcards' : 'Study Flashcards'}
-                    <span
-                      className={`text-xs font-mono-num ${
-                        showFlashcards ? 'text-amber-100' : 'text-amber-700 dark:text-amber-400'
-                      }`}
-                    >
-                      ({selected.keyDefinitions.length + selected.formulas.length})
-                    </span>
+                    <Sparkles className="w-4 h-4" />
+                    {showStudyKit ? 'Hide Study Kit' : 'Study Kit'}
                   </button>
                   <button
                     type="button"
@@ -408,39 +374,21 @@ export function TextbookView({
                 </div>
               </div>
 
-              {showVideoLesson && (
-                <div className="p-4 rounded-xl border border-teal-200 dark:border-teal-800/60 bg-teal-50/30 dark:bg-slate-900/40 space-y-3">
+              {showStudyKit && (
+                <div className="p-4 rounded-xl border border-teal-200 dark:border-teal-800/60 bg-teal-50/25 dark:bg-slate-900/40 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Animated Video Lesson — Ch. {selected.chapterNumber}
+                      Quick Study Kit — Ch. {selected.chapterNumber}
                     </h3>
                     <button
                       type="button"
-                      onClick={() => setShowVideoLesson(false)}
+                      onClick={() => setShowStudyKit(false)}
                       className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                     >
                       Close
                     </button>
                   </div>
-                  <VideoLessonPlayer chapter={selected} />
-                </div>
-              )}
-
-              {showFlashcards && (
-                <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/30 dark:bg-slate-900/40 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Flashcard Study Mode — Ch. {selected.chapterNumber}
-                    </h3>
-                    <button
-                      type="button"
-                      onClick={() => setShowFlashcards(false)}
-                      className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-                    >
-                      Close
-                    </button>
-                  </div>
-                  <FlashcardsPanel chapter={selected} />
+                  <QuickStudyKit chapter={selected} />
                 </div>
               )}
 

@@ -23,7 +23,6 @@ import {
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/appwrite.ts';
-import { claimAudioChannel, registerAudioChannel } from '../lib/audio-bus.ts';
 import {
   invokeTauri,
   isTauriDesktop,
@@ -58,8 +57,7 @@ import {
 import { Classroom3D, type TeacherExpression } from './Classroom3D.tsx';
 import { VisualDemoPanel } from './VisualDemoPanel.tsx';
 import { ScratchpadCanvas } from './ScratchpadCanvas.tsx';
-import { FlashcardsPanel } from './FlashcardsPanel.tsx';
-import { VideoLessonPlayer } from './VideoLessonPlayer.tsx';
+import { QuickStudyKit } from './QuickStudyKit.tsx';
 import { ArchiveChatsModal, NewChatChapterModal } from './ChatArchiveModal.tsx';
 import { QuestionModePanel } from './QuestionModePanel.tsx';
 import { DesktopClassroomControlsModal } from './DesktopClassroomControlsModal.tsx';
@@ -164,7 +162,7 @@ export function ClassroomView({
     `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
     ...(activeChapter.learningObjectives.slice(0, 2)),
   ]);
-  const [activeTab, setActiveTab] = useState<'visual' | 'scratchpad' | 'flashcards' | 'video'>('visual');
+  const [activeTab, setActiveTab] = useState<'visual' | 'scratchpad' | 'studykit'>('visual');
   const [attachedPhoto, setAttachedPhoto] = useState<{
     base64: string;
     mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
@@ -343,15 +341,6 @@ export function ClassroomView({
     setIsSpeaking(false);
     setLoadingVoice(false);
   };
-
-  const stopSpeakingRef = useRef(stopSpeaking);
-  stopSpeakingRef.current = stopSpeaking;
-
-  useEffect(() => {
-    return registerAudioChannel('classroom', () => {
-      stopSpeakingRef.current();
-    });
-  }, []);
 
   // Synchronously prime AudioContext inside a user gesture so async TTS fetches never lose unlock permission
   const primeAudio = () => {
@@ -1421,7 +1410,6 @@ export function ClassroomView({
   ) => {
     if (!voiceEnabledRef.current && !bypassMute) return;
     if (bypassMute) primeAudio();
-    claimAudioChannel('classroom');
     stopSpeaking();
     const token = speakTokenRef.current;
 
@@ -2819,38 +2807,20 @@ export function ClassroomView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('flashcards')}
+                  onClick={() => setActiveTab('studykit')}
                   className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                    activeTab === 'flashcards'
+                    activeTab === 'studykit'
                       ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  Flashcards
-                  {activeChapter.keyDefinitions.length + activeChapter.formulas.length > 0 && (
-                    <span className="ml-1 text-[10px] font-mono-num text-teal-700 dark:text-teal-400">
-                      ({activeChapter.keyDefinitions.length + activeChapter.formulas.length})
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('video')}
-                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                    activeTab === 'video'
-                      ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
-                      : 'text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  Video Lesson
+                  Study Kit
                 </button>
               </div>
               <span className="hidden xl:inline text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {activeTab === 'flashcards'
-                  ? `Ch. ${activeChapter.chapterNumber} flashcards`
-                  : activeTab === 'video'
-                    ? `Ch. ${activeChapter.chapterNumber} animated video`
-                    : `Ch. ${activeChapter.chapterNumber} visual aid`}
+                {activeTab === 'studykit'
+                  ? `Ch. ${activeChapter.chapterNumber} quick study`
+                  : `Ch. ${activeChapter.chapterNumber} visual aid`}
               </span>
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-2.5">
@@ -2868,14 +2838,11 @@ export function ClassroomView({
                 />
               ) : activeTab === 'scratchpad' ? (
                 <ScratchpadCanvas />
-              ) : activeTab === 'flashcards' ? (
-                <FlashcardsPanel chapter={activeChapter} compact />
               ) : (
-                <VideoLessonPlayer
+                <QuickStudyKit
                   chapter={activeChapter}
                   compact
-                  voiceId={selectedVoiceId}
-                  reducedMotion={reducedMotion || desktopPrefs.lowPerfGraphics}
+                  onAskTeacher={(prompt) => setInput(prompt)}
                 />
               )}
             </div>
