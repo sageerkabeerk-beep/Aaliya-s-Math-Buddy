@@ -10,7 +10,13 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { buildBlackboardVisualSpec } from '../lib/blackboard-visuals.ts';
+import {
+  buildBlackboardVisualSpec,
+} from '../lib/blackboard-visuals.ts';
+import {
+  VOICE_SPEED_OPTIONS,
+  type VoiceSpeedId,
+} from '../lib/voice-models.ts';
 import type { DefinitionItem, WorkedExample } from '../types.ts';
 import { BlackboardVisualSketch } from './BlackboardVisualSketch.tsx';
 
@@ -28,6 +34,8 @@ interface TeacherBlackboardModalProps {
   isWriting: boolean;
   isSpeaking: boolean;
   voiceEnabled: boolean;
+  voiceSpeed?: VoiceSpeedId;
+  onChangeVoiceSpeed?: (speed: VoiceSpeedId) => void;
   autoOpenOnWrite: boolean;
   latestTeacherNote?: string;
   onToggleAutoOpen: () => void;
@@ -51,6 +59,8 @@ export function TeacherBlackboardModal({
   isWriting,
   isSpeaking,
   voiceEnabled,
+  voiceSpeed = 0.85,
+  onChangeVoiceSpeed,
   autoOpenOnWrite,
   latestTeacherNote,
   onToggleAutoOpen,
@@ -95,7 +105,7 @@ export function TeacherBlackboardModal({
     setRevealedCount(0);
     setTypedLastLine('');
 
-    const stepMs = 18;
+    const stepMs = Math.max(16, Math.round(22 / Math.max(0.7, voiceSpeed)));
     const timer = window.setInterval(() => {
       if (cancelled) return;
       const target = String(lines[lineIdx] ?? '').trim();
@@ -129,7 +139,7 @@ export function TeacherBlackboardModal({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isOpen, writeCycle, replaySeed, lines]);
+  }, [isOpen, writeCycle, replaySeed, lines, voiceSpeed]);
 
   // Initialize optional rough-work student chalk canvas
   useEffect(() => {
@@ -261,6 +271,30 @@ export function TeacherBlackboardModal({
               <PenTool className="w-3.5 h-3.5" />
               {chalkPadOpen ? 'Hide Chalk Pad' : 'Rough Work Pad'}
             </button>
+
+            {onChangeVoiceSpeed && (
+              <div
+                role="group"
+                aria-label="Adjust teacher voice speed"
+                className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[#0A2523] border border-white/15"
+              >
+                {VOICE_SPEED_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => onChangeVoiceSpeed(opt.value)}
+                    title={opt.label}
+                    className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors ${
+                      voiceSpeed === opt.value
+                        ? 'bg-amber-300 text-slate-950'
+                        : 'text-slate-200 hover:bg-white/10'
+                    }`}
+                  >
+                    {opt.shortLabel}
+                  </button>
+                ))}
+              </div>
+            )}
 
             <button
               type="button"

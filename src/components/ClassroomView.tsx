@@ -40,10 +40,14 @@ import {
 import { collectSubjects, getSubjectLanguage } from '../lib/subjects.ts';
 import {
   cleanTextForSpeech,
+  DEFAULT_VOICE_SPEED,
   pickPreferredBrowserVoice,
   resolveVoiceModel,
+  resolveVoiceSpeed,
   splitSpeechSegments,
   VOICE_MODEL_OPTIONS,
+  VOICE_SPEED_OPTIONS,
+  type VoiceSpeedId,
 } from '../lib/voice-models.ts';
 import {
   GENERATED_IMAGES,
@@ -71,6 +75,7 @@ import { ChapterExamPanel } from './ChapterExamPanel.tsx';
 import { TeacherBlackboardModal } from './TeacherBlackboardModal.tsx';
 
 const VOICE_PREF_KEY = 'mathbuddy_voice_model_id_v3';
+const VOICE_SPEED_PREF_KEY = 'mathbuddy_voice_speed_v1';
 const ML_VOICE_PREF_KEY = 'mathbuddy_ml_voice_enabled';
 
 interface ClassroomViewProps {
@@ -193,6 +198,15 @@ export function ClassroomView({
       return false;
     }
   });
+  const [voiceSpeed, setVoiceSpeed] = useState<VoiceSpeedId>(() => {
+    try {
+      const raw = Number(localStorage.getItem(VOICE_SPEED_PREF_KEY));
+      if (Number.isFinite(raw) && raw > 0) return resolveVoiceSpeed(raw).value;
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_VOICE_SPEED;
+  });
   const [listening, setListening] = useState(false);
   const [micNote, setMicNote] = useState('');
   const [blackboardLines, setBlackboardLines] = useState<string[]>([
@@ -265,6 +279,8 @@ export function ClassroomView({
   voiceEnabledRef.current = voiceEnabled;
   const selectedVoiceIdRef = useRef<string>(selectedVoiceId);
   selectedVoiceIdRef.current = selectedVoiceId;
+  const voiceSpeedRef = useRef<VoiceSpeedId>(voiceSpeed);
+  voiceSpeedRef.current = voiceSpeed;
   const isSpeakingRef = useRef<boolean>(isSpeaking);
   isSpeakingRef.current = isSpeaking;
   const lastSpokeEndedAtRef = useRef<number>(0);
@@ -274,12 +290,16 @@ export function ClassroomView({
   const doubtLoggedRef = useRef<boolean>(false);
   const activeSpeechInfoRef = useRef<{
     fullText: string;
+    lang: string;
+    ml?: string;
     chunks: string[];
     currentChunkIndex: number;
     startedAtMs: number;
     estimatedDurationMs: number;
   }>({
     fullText: '',
+    lang: 'en-IN',
+    ml: undefined,
     chunks: [],
     currentChunkIndex: 0,
     startedAtMs: 0,
@@ -312,6 +332,20 @@ export function ClassroomView({
       localStorage.setItem(VOICE_PREF_KEY, nextId);
     } catch {
       // ignore storage errors
+    }
+  };
+
+  const handleVoiceSpeedChange = (nextSpeed: VoiceSpeedId) => {
+    setVoiceSpeed(nextSpeed);
+    voiceSpeedRef.current = nextSpeed;
+    try {
+      localStorage.setItem(VOICE_SPEED_PREF_KEY, String(nextSpeed));
+    } catch {
+      // ignore storage errors
+    }
+    if (isSpeakingRef.current && activeSpeechInfoRef.current.fullText && voiceEnabledRef.current) {
+      const info = activeSpeechInfoRef.current;
+      void speakText(info.fullText, info.lang || lessonTtsLang, info.ml, true);
     }
   };
 
@@ -770,9 +804,8 @@ export function ClassroomView({
         await new Promise<void>((resolve) => {
           const utter = new SpeechSynthesisUtterance(chunk);
           utter.lang = preferred?.lang || lang;
-          utter.rate = lang.toLowerCase().startsWith('en')
-            ? Math.max(0.98, voiceModel.rateHint)
-            : 0.98;
+          const targetBrowserRate = Math.max(0.65, Math.min(1.3, voiceSpeedRef.current));
+          utter.rate = targetBrowserRate;
           utter.pitch = voiceModel.gender === 'female' ? 1.01 : 0.98;
           if (preferred) utter.voice = preferred;
 
@@ -783,8 +816,11 @@ export function ClassroomView({
             window.clearTimeout(safetyTimer);
             resolve();
           };
-          // Guard against Chrome silently hanging without firing onend (allow slower Indic voices to finish)
-          const safetyTimer = window.setTimeout(finish, Math.max(5500, chunk.length * 220));
+          // Guard against Chrome silently hanging without firing onend (scale timeout by slower playback speed)
+          const safetyTimer = window.setTimeout(
+            finish,
+            Math.max(7000, Math.round((chunk.length * 240) / targetBrowserRate)),
+          );
 
           utter.onstart = () => {
             if (speakTokenRef.current !== token) return;
@@ -857,6 +893,7 @@ export function ClassroomView({
 
         const source = ctx.createBufferSource();
         source.buffer = audioBuffer;
+        source.playbackRate.value = resolveVoiceSpeed(voiceSpeedRef.current).audioPlaybackRate;
 
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 512;
@@ -907,6 +944,7 @@ export function ClassroomView({
     const blobUrl = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' }));
     htmlAudioUrlRef.current = blobUrl;
     const el = new Audio(blobUrl);
+    el.playbackRate = resolveVoiceSpeed(voiceSpeedRef.current).audioPlaybackRate;
     htmlAudioRef.current = el;
     let pulseTimer = 0;
     const cleanup = () => {
@@ -961,15 +999,19 @@ export function ClassroomView({
   type SharedAudioTimeline = {
     nextStartTime: number;
     started: boolean;
+    playbackRate: number;
     analyser: AnalyserNode | null;
     dataArray: Uint8Array<ArrayBuffer> | null;
     meterRunning: boolean;
     lastSource: AudioBufferSourceNode | null;
   };
 
-  const createAudioTimeline = (): SharedAudioTimeline => ({
+  const createAudioTimeline = (
+    playbackRate = resolveVoiceSpeed(voiceSpeedRef.current).audioPlaybackRate,
+  ): SharedAudioTimeline => ({
     nextStartTime: 0,
     started: false,
+    playbackRate,
     analyser: null,
     dataArray: null,
     meterRunning: false,
@@ -1091,6 +1133,7 @@ export function ClassroomView({
     const node = ensureTimelineMeter(ctx, tl, token);
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
+    source.playbackRate.value = tl.playbackRate;
     source.connect(node);
 
     const startAt =
@@ -1099,7 +1142,7 @@ export function ClassroomView({
         : ctx.currentTime + 0.03;
 
     tl.started = true;
-    tl.nextStartTime = startAt + audioBuffer.duration;
+    tl.nextStartTime = startAt + audioBuffer.duration / tl.playbackRate;
     tl.lastSource = source;
     scheduledSourcesRef.current.push(source);
     source.onended = () => {
@@ -1141,6 +1184,7 @@ export function ClassroomView({
       }
     }
     const ctx = audioCtxRef.current;
+    const speedOpt = resolveVoiceSpeed(voiceSpeedRef.current);
 
     const res = await authFetch('/api/tts/stream', {
       method: 'POST',
@@ -1149,6 +1193,7 @@ export function ClassroomView({
         text: cleaned,
         language: lang,
         voiceId: modelId,
+        speed: speedOpt.value,
         subjectLanguageClass: isLanguageImmersion,
       }),
     });
@@ -1235,6 +1280,7 @@ export function ClassroomView({
       const node = ensureTimelineMeter(ctx, tl, token);
       const source = ctx.createBufferSource();
       source.buffer = audioBuffer;
+      source.playbackRate.value = tl.playbackRate;
       source.connect(node);
 
       const startAt = isFreshOrUnderrun
@@ -1242,7 +1288,7 @@ export function ClassroomView({
         : tl.nextStartTime;
       tl.started = true;
       source.start(startAt);
-      tl.nextStartTime = startAt + audioBuffer.duration;
+      tl.nextStartTime = startAt + audioBuffer.duration / tl.playbackRate;
       tl.lastSource = source;
       scheduledSourcesRef.current.push(source);
       source.onended = () => {
@@ -1382,12 +1428,15 @@ export function ClassroomView({
     if (!cleaned || speakTokenRef.current !== token) return;
     const speakableFull = cleanTextForSpeech(cleaned, lang, 3600) || cleaned;
     const chunks = splitIntoSpeechChunks(speakableFull, 150);
+    const speedOpt = resolveVoiceSpeed(voiceSpeedRef.current);
     activeSpeechInfoRef.current = {
       fullText: cleaned,
+      lang,
+      ml: optionalMl,
       chunks,
       currentChunkIndex: 0,
       startedAtMs: Date.now(),
-      estimatedDurationMs: Math.max(2500, speakableFull.length * 60),
+      estimatedDurationMs: Math.max(2500, Math.round((speakableFull.length * 60) / speedOpt.value)),
     };
     const model = resolveVoiceModel(selectedVoiceIdRef.current);
 
@@ -1398,13 +1447,13 @@ export function ClassroomView({
     }
 
     const segments = splitSpeechSegments(speakableFull, 240, 380);
-    const sharedTimeline = createAudioTimeline();
+    const sharedTimeline = createAudioTimeline(speedOpt.audioPlaybackRate);
     let skipSpeakFallback = false;
 
     for (let idx = 0; idx < segments.length; idx++) {
       if (speakTokenRef.current !== token) return;
       const segText = segments[idx]!;
-      const segCacheKey = `${model.id}|${lang}|${segText}`;
+      const segCacheKey = `${model.id}|${lang}|${speedOpt.value}|${segText}`;
       const isLast = idx === segments.length - 1;
 
       // 1. Instant client-side PCM cache hit (<10ms) — schedules seamlessly onto sharedTimeline
@@ -1479,7 +1528,7 @@ export function ClassroomView({
 
       // 3. Secondary Gemini path: WAV via /api/tts/speak (only on SSE transport failure)
       if (!skipSpeakFallback) {
-        const wavCacheKey = `${model.id}|${lang}|${remainingText}`;
+        const wavCacheKey = `${model.id}|${lang}|${speedOpt.value}|${remainingText}`;
         const clientCached = clientTtsCacheRef.current.get(wavCacheKey);
         if (clientCached) {
           setVoiceNote('');
@@ -1503,6 +1552,7 @@ export function ClassroomView({
               text: remainingText,
               language: lang,
               voiceId: model.id,
+              speed: speedOpt.value,
               subjectLanguageClass: isLanguageImmersion,
             }),
           });
@@ -3345,6 +3395,37 @@ export function ClassroomView({
               )}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Pace
+                </span>
+                <div
+                  role="group"
+                  aria-label="Adjust teacher speaking speed"
+                  className="inline-flex items-center gap-0.5 p-0.5 rounded-md bg-slate-200/70 dark:bg-slate-800/80"
+                >
+                  {VOICE_SPEED_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => handleVoiceSpeedChange(opt.value)}
+                      title={opt.label}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                        voiceSpeed === opt.value
+                          ? 'bg-white dark:bg-[#151E29] text-teal-800 dark:text-teal-200 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {resolveVoiceSpeed(voiceSpeed).label}
+                </span>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
               {subjectLang ? (
                 <span className="text-[11px] font-medium text-teal-700 dark:text-teal-300">
                   Speaking &amp; teaching in {subjectLang.englishName} ({subjectLang.nativeName})
@@ -3860,6 +3941,8 @@ export function ClassroomView({
         isWriting={isTeacherWriting}
         isSpeaking={isSpeaking}
         voiceEnabled={voiceEnabled}
+        voiceSpeed={voiceSpeed}
+        onChangeVoiceSpeed={handleVoiceSpeedChange}
         autoOpenOnWrite={autoOpenBoardOnWrite}
         latestTeacherNote={[...messages].reverse().find((m) => m.role === 'assistant')?.messageEn?.trim() || undefined}
         onToggleAutoOpen={() => setAutoOpenBoardOnWrite((v) => !v)}

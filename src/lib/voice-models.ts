@@ -18,6 +18,67 @@ export interface VoiceModelOption {
   rateHint: number;
 }
 
+export type VoiceSpeedId = 0.75 | 0.85 | 1.0 | 1.15;
+
+export interface VoiceSpeedOption {
+  value: VoiceSpeedId;
+  shortLabel: string;
+  label: string;
+  livePaceInstruction: string;
+  audioPlaybackRate: number;
+}
+
+export const DEFAULT_VOICE_SPEED: VoiceSpeedId = 0.85;
+
+export const VOICE_SPEED_OPTIONS: VoiceSpeedOption[] = [
+  {
+    value: 0.75,
+    shortLabel: '0.75×',
+    label: 'Very Slow (0.75×)',
+    livePaceInstruction:
+      'very slowly, gently, and clearly word-by-word with calm pauses between phrases so a young student who needs extra time can follow easily',
+    audioPlaybackRate: 0.86,
+  },
+  {
+    value: 0.85,
+    shortLabel: '0.85×',
+    label: 'Calm & Clear (0.85×)',
+    livePaceInstruction:
+      'slowly, calmly, and patiently at a gentle Indian classroom pace with clear pronunciation and brief pauses between steps',
+    audioPlaybackRate: 0.94,
+  },
+  {
+    value: 1.0,
+    shortLabel: '1.0×',
+    label: 'Normal (1.0×)',
+    livePaceInstruction: 'at a steady, clear, conversational Indian classroom pace',
+    audioPlaybackRate: 1.0,
+  },
+  {
+    value: 1.15,
+    shortLabel: '1.15×',
+    label: 'Brisk (1.15×)',
+    livePaceInstruction: 'at a lively, clear classroom pace',
+    audioPlaybackRate: 1.12,
+  },
+];
+
+export function resolveVoiceSpeed(raw?: number | null): VoiceSpeedOption {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    let best = VOICE_SPEED_OPTIONS[1]!;
+    let bestDist = Infinity;
+    for (const opt of VOICE_SPEED_OPTIONS) {
+      const dist = Math.abs(opt.value - raw);
+      if (dist < bestDist) {
+        best = opt;
+        bestDist = dist;
+      }
+    }
+    return best;
+  }
+  return VOICE_SPEED_OPTIONS[1]!;
+}
+
 export const DEFAULT_VOICE_MODEL_ID = 'studio:Kore';
 
 export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
@@ -34,11 +95,11 @@ export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
     accent: 'Indian English (en-IN)',
     gender: 'female',
     enStyle:
-      'Speak as an authentic, warm, smiling Indian English female Grade 5 school teacher from Kerala, India. Natural South Indian English accent and melodic classroom intonation, soft conversational rhythm, caring warmth — never monotone or robotic.',
+      'Speak as an authentic, warm, smiling Indian English female Grade 5 school teacher from Kerala, India. Natural South Indian English accent, calm unhurried classroom rhythm, clear pronunciation, and caring warmth — never rushed or robotic.',
     mlStyle:
-      'Speak as a warm, caring Kerala Malayalam female school teacher talking naturally to a 10-year-old girl with gentle tone, soft smile, and clear conversational pacing.',
+      'Speak as a warm, caring Kerala Malayalam female school teacher talking gently to a 10-year-old girl with a calm, slow, clear conversational pace.',
     pitchHint: 1.0,
-    rateHint: 0.98,
+    rateHint: 0.9,
   },
   {
     id: 'studio:Zephyr',
@@ -143,13 +204,16 @@ export function getVoiceStyleForLanguage(
   voice: VoiceModelOption,
   lang: string,
   languageLabel?: string,
+  speed?: number | null,
 ): string {
+  const speedOpt = resolveVoiceSpeed(speed);
+  const paceTail = `Speak ${speedOpt.livePaceInstruction}.`;
   const lower = lang.toLowerCase();
-  if (lower.startsWith('en')) return voice.enStyle;
-  if (lower.startsWith('ml')) return voice.mlStyle;
+  if (lower.startsWith('en')) return `${voice.enStyle} ${paceTail}`;
+  if (lower.startsWith('ml')) return `${voice.mlStyle} ${paceTail}`;
   const label = languageLabel || lang;
   const genderWord = voice.gender === 'female' ? 'female' : 'male';
-  return `Speak as a warm, caring, smiling ${genderWord} Grade 5 ${label} school teacher talking naturally to a 10-year-old student in clear, fluent ${label} with gentle conversational pacing — never monotone or robotic.`;
+  return `Speak as a warm, caring, smiling ${genderWord} Grade 5 ${label} school teacher talking gently to a 10-year-old student in clear, simple ${label}. ${paceTail}`;
 }
 
 export function cleanTextForSpeech(input: string, lang: string, maxChars = 3600): string {

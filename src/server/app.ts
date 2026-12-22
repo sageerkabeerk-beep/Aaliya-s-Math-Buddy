@@ -50,8 +50,10 @@ import {
 } from '../lib/gemini.ts';
 import {
   cleanTextForSpeech,
+  DEFAULT_VOICE_SPEED,
   getVoiceStyleForLanguage,
   resolveVoiceModel,
+  resolveVoiceSpeed,
   type VoiceModelOption,
 } from '../lib/voice-models.ts';
 
@@ -2168,6 +2170,7 @@ async function streamGeminiLiveSpeech(params: {
   voiceName: string;
   language: string;
   gender: 'female' | 'male';
+  speed?: number;
   isAborted: () => boolean;
   onFirstAudio: (sampleRate: number) => void;
   onAudioChunk: (base64Pcm: string, rawBuf: Buffer) => void;
@@ -2181,11 +2184,12 @@ async function streamGeminiLiveSpeech(params: {
   let sentStart = false;
   let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
   const langLabel = getLanguageNameByTtsCode(params.language);
+  const speedOpt = resolveVoiceSpeed(params.speed);
   const sysPrompt = params.language.toLowerCase().startsWith('ml')
-    ? `You are a pure Malayalam text-to-speech reader in a warm Kerala ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word at a natural lively classroom pace, starting immediately. Never add greetings, extra words, or commentary.`
+    ? `You are a pure Malayalam text-to-speech reader in a warm Kerala ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word ${speedOpt.livePaceInstruction}, starting immediately. Never add greetings, extra words, or commentary.`
     : params.language.toLowerCase().startsWith('en')
-      ? `You are a pure text-to-speech reader in a warm, natural Indian English ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word at a natural lively classroom pace, starting immediately. Never reply, greet, or add extra words.`
-      : `You are a pure ${langLabel} text-to-speech reader in a warm, natural ${params.gender} Grade 5 school teacher voice. Speak ONLY the exact text provided by the user word-for-word in natural ${langLabel} at a natural lively pace, starting immediately. Never reply, translate, greet, or add extra words.`;
+      ? `You are a pure text-to-speech reader in a warm, gentle Indian English ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word ${speedOpt.livePaceInstruction}, starting immediately. Never reply, greet, or add extra words.`
+      : `You are a pure ${langLabel} text-to-speech reader in a warm, gentle ${params.gender} Grade 5 school teacher voice. Speak ONLY the exact text provided by the user word-for-word in natural ${langLabel} ${speedOpt.livePaceInstruction}, starting immediately. Never reply, translate, greet, or add extra words.`;
 
   const flushBatch = () => {
     if (pendingBytes === 0) return;
@@ -2306,6 +2310,7 @@ const ttsSchema = z.object({
     .regex(/^[a-z]{2,3}(-[A-Za-z]{2})?$/)
     .default('en-IN'),
   voiceId: z.string().trim().max(40).optional(),
+  speed: z.number().min(0.6).max(1.5).optional(),
   subjectLanguageClass: z.boolean().optional(),
 });
 
@@ -2364,7 +2369,8 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    const cacheKey = `${voice.id}|${language}|${spokenText}`;
+    const speedOpt = resolveVoiceSpeed(parsed.data.speed ?? DEFAULT_VOICE_SPEED);
+    const cacheKey = `${voice.id}|${language}|${speedOpt.value}|${spokenText}`;
     const cachedPcm = ttsPcmCache.get(cacheKey);
     if (cachedPcm) {
       ttsPcmCache.delete(cacheKey);
@@ -2401,6 +2407,7 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
           voiceName: liveVoiceName,
           language,
           gender: voice.gender,
+          speed: speedOpt.value,
           isAborted: () => clientClosed,
           onFirstAudio: (detectedRate) => {
             streamedAnyAudio = true;
@@ -2455,7 +2462,12 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
     // 2. Secondary fallback: Gemini 3.8 TTS (strict 3.5s budget so 429 retries never stall 32s)
     if (voice.geminiModel && voice.geminiVoice && !clientClosed) {
       const audioAi = getGeminiAudioClient();
-      const style = getVoiceStyleForLanguage(voice, language, getLanguageNameByTtsCode(language));
+      const style = getVoiceStyleForLanguage(
+        voice,
+        language,
+        getLanguageNameByTtsCode(language),
+        speedOpt.value,
+      );
       const candidateModels = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
 
       for (const modelName of candidateModels) {
@@ -2616,7 +2628,8 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
       return;
     }
 
-    const cacheKey = `${voice.id}|${language}|${spokenText}`;
+    const speedOpt = resolveVoiceSpeed(parsed.data.speed ?? DEFAULT_VOICE_SPEED);
+    const cacheKey = `${voice.id}|${language}|${speedOpt.value}|${spokenText}`;
     const cached = ttsCache.get(cacheKey);
     if (cached) {
       ttsCache.delete(cacheKey);
@@ -2646,6 +2659,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
           voiceName: liveVoiceName,
           language,
           gender: voice.gender,
+          speed: speedOpt.value,
           isAborted: () => false,
           onFirstAudio: () => {},
           onAudioChunk: () => {},
@@ -2681,7 +2695,12 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
     // 2. Fallback: Gemini 3.8 TTS with strict 3.5s budget
     if (voice.geminiModel && voice.geminiVoice) {
       const audioAi = getGeminiAudioClient();
-      const style = getVoiceStyleForLanguage(voice, language, getLanguageNameByTtsCode(language));
+      const style = getVoiceStyleForLanguage(
+        voice,
+        language,
+        getLanguageNameByTtsCode(language),
+        speedOpt.value,
+      );
       const candidateModels = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
 
       for (const modelName of candidateModels) {
