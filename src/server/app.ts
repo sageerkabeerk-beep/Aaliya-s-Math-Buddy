@@ -14,6 +14,7 @@ import {
   getAdminAppwrite,
   getGlobalSettings,
   getLastAppwriteConfigIssue,
+  invalidateChapterCache,
   invalidateConfigCaches,
   isAppwriteConfigured,
   mapChapterDoc,
@@ -23,6 +24,13 @@ import {
   safeJsonParse,
   staticChaptersFallback,
 } from './appwrite.ts';
+import {
+  collectSubjects,
+  DEFAULT_SUBJECT,
+  getSubjectPreset,
+  isMathSubject,
+  normalizeSubjectName,
+} from '../lib/subjects.ts';
 import {
   canAccessStudent,
   requireAuth,
@@ -200,34 +208,393 @@ app.get('/api/public/meta', async (_req: Request, res: Response) => {
   }
 });
 
-app.get('/api/chapters', async (_req: Request, res: Response) => {
+const chapterDefinitionSchema = z.object({
+  term: z.string().trim().min(1).max(120),
+  definitionEn: z.string().trim().min(1).max(800),
+  definitionMl: z.string().trim().max(800).optional().default(''),
+});
+
+const chapterFormulaSchema = z.object({
+  label: z.string().trim().min(1).max(120),
+  expression: z.string().trim().min(1).max(400),
+  note: z.string().trim().max(300).optional().default(''),
+});
+
+const chapterExampleSchema = z.object({
+  title: z.string().trim().min(1).max(140),
+  pageRef: z.string().trim().max(80).optional().default(''),
+  problem: z.string().trim().min(1).max(800),
+  steps: z.array(z.string().trim().min(1).max(400)).min(1).max(8),
+  answer: z.string().trim().min(1).max(400),
+});
+
+const createChapterSchema = z.object({
+  subject: z.string().trim().min(2).max(64),
+  chapterNumber: z.coerce.number().int().min(1).max(99),
+  title: z.string().trim().min(2).max(160),
+  startPage: z.coerce.number().int().min(1).max(999).default(1),
+  endPage: z.coerce.number().int().min(1).max(999).default(10),
+  textbookTitle: z.string().trim().max(200).optional().default(''),
+  author: z.string().trim().max(120).optional().default(''),
+  publisher: z.string().trim().max(200).optional().default(''),
+  summary: z.string().trim().min(5).max(4000),
+  malayalamSummary: z.string().trim().max(4000).optional().default(''),
+  visualMode: z.string().trim().max(40).optional().default(''),
+  learningObjectives: z.array(z.string().trim().min(1).max(400)).max(12).optional().default([]),
+  keyDefinitions: z.array(chapterDefinitionSchema).max(12).optional().default([]),
+  formulas: z.array(chapterFormulaSchema).max(12).optional().default([]),
+  workedExamples: z.array(chapterExampleSchema).max(8).optional().default([]),
+});
+
+const updateChapterSchema = createChapterSchema.partial();
+
+app.get('/api/chapters', async (req: Request, res: Response) => {
   try {
+    const requestedSubject =
+      typeof req.query['subject'] === 'string' && req.query['subject'].trim()
+        ? normalizeSubjectName(req.query['subject'])
+        : null;
+
     if (!isAppwriteConfigured() || getLastAppwriteConfigIssue()) {
-      res.json({ chapters: staticChaptersFallback() });
+      const all = staticChaptersFallback();
+      const subjects = collectSubjects(all);
+      const filtered = requestedSubject
+        ? all.filter((c) => c.subject.toLowerCase() === requestedSubject.toLowerCase())
+        : all;
+      res.json({ chapters: filtered, subjects });
       return;
     }
     await ensureAppwriteSeedData();
     if (getLastAppwriteConfigIssue()) {
-      res.json({ chapters: staticChaptersFallback() });
+      const all = staticChaptersFallback();
+      const subjects = collectSubjects(all);
+      const filtered = requestedSubject
+        ? all.filter((c) => c.subject.toLowerCase() === requestedSubject.toLowerCase())
+        : all;
+      res.json({ chapters: filtered, subjects });
       return;
     }
     const { tablesDB, databaseId } = getAdminAppwrite();
     const list = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
-      Query.orderAsc('chapterNumber'),
-      Query.limit(50),
+      Query.limit(200),
     ]);
-    res.json({
-      chapters:
-        list.rows.length > 0
-          ? list.rows.map((d) => mapChapterDoc(d as unknown as Record<string, unknown>))
-          : staticChaptersFallback(),
+    const allChapters =
+      list.rows.length > 0
+        ? list.rows.map((d) => mapChapterDoc(d as unknown as Record<string, unknown>))
+        : staticChaptersFallback();
+    const subjects = collectSubjects(allChapters);
+    allChapters.sort((a, b) => {
+      const sa = subjects.findIndex((s) => s.toLowerCase() === a.subject.toLowerCase());
+      const sb = subjects.findIndex((s) => s.toLowerCase() === b.subject.toLowerCase());
+      if (sa !== sb) return sa - sb;
+      return a.chapterNumber - b.chapterNumber;
     });
+    const chapters = requestedSubject
+      ? allChapters.filter((c) => c.subject.toLowerCase() === requestedSubject.toLowerCase())
+      : allChapters;
+    res.json({ chapters, subjects });
   } catch (error) {
     const issue = recordAppwriteConfigIssue(error);
     if (!issue) console.error('Failed to load Appwrite chapters:', error);
-    res.json({ chapters: staticChaptersFallback() });
+    const all = staticChaptersFallback();
+    res.json({ chapters: all, subjects: collectSubjects(all) });
   }
 });
+
+app.post(
+  '/api/chapters/generate-from-topic',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    const draftSchema = z.object({
+      subject: z.string().trim().min(2).max(64),
+      title: z.string().trim().min(2).max(160),
+      chapterNumber: z.coerce.number().int().min(1).max(99).default(1),
+      syllabusNotes: z.string().trim().max(2000).optional().default(''),
+    });
+    const parsed = draftSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter both a subject name and a chapter title.' });
+      return;
+    }
+
+    const subject = normalizeSubjectName(parsed.data.subject);
+    const preset = getSubjectPreset(subject);
+    const isMath = isMathSubject(subject);
+
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: TUTOR_MODEL,
+        generation_config: LOW_THINKING_CONFIG,
+        store: false,
+        system_instruction: `You are a curriculum designer for Grade 5 at The Oxford School, Trivandrum, Kerala, India. Create accurate, child-friendly chapter material for the subject "${subject}". Use clear English, familiar Indian/Kerala context, and include a concise natural Malayalam summary.`,
+        input: `Create a structured Grade 5 ${subject} chapter draft for Chapter ${parsed.data.chapterNumber}: "${parsed.data.title}".${parsed.data.syllabusNotes ? ` Extra notes from teacher: ${parsed.data.syllabusNotes}` : ''} Return JSON with summary, malayalamSummary, learningObjectives (4 items), keyDefinitions (3-4 items with term, definitionEn, definitionMl), formulas (2-4 key rules/facts with label, expression, note), and workedExamples (1-2 step-by-step ${isMath ? 'worked problems' : 'guided examples/activities'} with title, pageRef, problem, steps, answer).`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              summary: { type: 'string' },
+              malayalamSummary: { type: 'string' },
+              learningObjectives: { type: 'array', items: { type: 'string' } },
+              keyDefinitions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    term: { type: 'string' },
+                    definitionEn: { type: 'string' },
+                    definitionMl: { type: 'string' },
+                  },
+                  required: ['term', 'definitionEn', 'definitionMl'],
+                },
+              },
+              formulas: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    label: { type: 'string' },
+                    expression: { type: 'string' },
+                    note: { type: 'string' },
+                  },
+                  required: ['label', 'expression'],
+                },
+              },
+              workedExamples: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    pageRef: { type: 'string' },
+                    problem: { type: 'string' },
+                    steps: { type: 'array', items: { type: 'string' } },
+                    answer: { type: 'string' },
+                  },
+                  required: ['title', 'problem', 'steps', 'answer'],
+                },
+              },
+            },
+            required: ['summary', 'malayalamSummary', 'learningObjectives', 'keyDefinitions', 'formulas', 'workedExamples'],
+          },
+        },
+      });
+      const draft = safeJsonParse<Record<string, unknown>>(interaction.output_text?.trim() ?? '{}', {});
+      res.json({
+        draft: {
+          subject,
+          chapterNumber: parsed.data.chapterNumber,
+          title: parsed.data.title,
+          textbookTitle: preset.defaultTextbook,
+          visualMode: preset.defaultVisualMode,
+          ...draft,
+        },
+      });
+    } catch (error) {
+      console.error('Chapter draft generation failed:', error);
+      const formatted = formatGeminiError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  },
+);
+
+app.post(
+  '/api/chapters',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    const parsed = createChapterSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      res.status(400).json({
+        error: firstIssue
+          ? `Invalid chapter field (${firstIssue.path.join('.') || 'field'}): ${firstIssue.message}`
+          : 'Please complete the required chapter fields.',
+      });
+      return;
+    }
+
+    const data = parsed.data;
+    const subject = normalizeSubjectName(data.subject);
+    const preset = getSubjectPreset(subject);
+    const endPage = Math.max(data.startPage, data.endPage);
+
+    try {
+      await ensureAppwriteSeedData();
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const existingList = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
+        Query.equal('chapterNumber', data.chapterNumber),
+        Query.limit(50),
+      ]);
+      const duplicate = existingList.rows.find((row) => {
+        const rec = row as unknown as Record<string, unknown>;
+        return (
+          normalizeSubjectName(rec['subject'] ? String(rec['subject']) : DEFAULT_SUBJECT).toLowerCase() ===
+          subject.toLowerCase()
+        );
+      });
+      if (duplicate) {
+        res.status(409).json({
+          error: `${subject} Chapter ${data.chapterNumber} already exists. Choose a different chapter number or edit the existing chapter.`,
+        });
+        return;
+      }
+
+      const payload = {
+        subject,
+        chapterNumber: data.chapterNumber,
+        title: data.title,
+        startPage: data.startPage,
+        endPage,
+        textbookTitle: data.textbookTitle || preset.defaultTextbook,
+        author: data.author || 'School Curriculum',
+        publisher: data.publisher || 'The Oxford School, Trivandrum',
+        summary: data.summary,
+        malayalamSummary: data.malayalamSummary || '',
+        visualMode: data.visualMode || preset.defaultVisualMode,
+        learningObjectives: JSON.stringify(data.learningObjectives),
+        keyDefinitions: JSON.stringify(data.keyDefinitions),
+        formulas: JSON.stringify(data.formulas),
+        workedExamples: JSON.stringify(data.workedExamples),
+      };
+
+      const created = await tablesDB.createRow(
+        databaseId,
+        COLLECTIONS.textbookChapters,
+        ID.unique(),
+        payload,
+      );
+      invalidateChapterCache();
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'chapter_created',
+        targetType: 'textbook_chapters',
+        targetId: created.$id,
+        details: { subject, chapterNumber: data.chapterNumber, title: data.title },
+      });
+
+      res.status(201).json({
+        chapter: mapChapterDoc(created as unknown as Record<string, unknown>),
+      });
+    } catch (error) {
+      console.error('Create chapter error:', error);
+      const code = (error as { code?: number })?.code;
+      if (code === 409) {
+        res.status(409).json({
+          error: 'Could not add this chapter because the database still has an old unique chapter-number index. Please restart the server once so the schema migration runs.',
+        });
+        return;
+      }
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Unable to create chapter.' });
+    }
+  },
+);
+
+app.patch(
+  '/api/chapters/:id',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    const chapterId = String(req.params['id'] ?? '').trim();
+    const parsed = updateChapterSchema.safeParse(req.body);
+    if (!chapterId || !parsed.success) {
+      res.status(400).json({ error: 'Invalid chapter update data.' });
+      return;
+    }
+
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      const existing = (await tablesDB.getRow(
+        databaseId,
+        COLLECTIONS.textbookChapters,
+        chapterId,
+      )) as unknown as Record<string, unknown>;
+      const data = parsed.data;
+      const nextSubject = data.subject
+        ? normalizeSubjectName(data.subject)
+        : normalizeSubjectName(existing['subject'] ? String(existing['subject']) : DEFAULT_SUBJECT);
+      const nextStart = data.startPage ?? Number(existing['startPage'] ?? 1);
+      const nextEnd = Math.max(nextStart, data.endPage ?? Number(existing['endPage'] ?? nextStart));
+
+      const payload: Record<string, unknown> = {
+        subject: nextSubject,
+        startPage: nextStart,
+        endPage: nextEnd,
+      };
+      if (data.chapterNumber !== undefined) payload['chapterNumber'] = data.chapterNumber;
+      if (data.title !== undefined) payload['title'] = data.title;
+      if (data.textbookTitle !== undefined) payload['textbookTitle'] = data.textbookTitle;
+      if (data.author !== undefined) payload['author'] = data.author;
+      if (data.publisher !== undefined) payload['publisher'] = data.publisher;
+      if (data.summary !== undefined) payload['summary'] = data.summary;
+      if (data.malayalamSummary !== undefined) payload['malayalamSummary'] = data.malayalamSummary;
+      if (data.visualMode !== undefined) payload['visualMode'] = data.visualMode;
+      if (data.learningObjectives !== undefined) {
+        payload['learningObjectives'] = JSON.stringify(data.learningObjectives);
+      }
+      if (data.keyDefinitions !== undefined) {
+        payload['keyDefinitions'] = JSON.stringify(data.keyDefinitions);
+      }
+      if (data.formulas !== undefined) payload['formulas'] = JSON.stringify(data.formulas);
+      if (data.workedExamples !== undefined) {
+        payload['workedExamples'] = JSON.stringify(data.workedExamples);
+      }
+
+      const updated = await tablesDB.updateRow(
+        databaseId,
+        COLLECTIONS.textbookChapters,
+        chapterId,
+        payload,
+      );
+      invalidateChapterCache();
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'chapter_updated',
+        targetType: 'textbook_chapters',
+        targetId: chapterId,
+        details: { subject: nextSubject, title: data.title ?? existing['title'] },
+      });
+      res.json({ chapter: mapChapterDoc(updated as unknown as Record<string, unknown>) });
+    } catch (error) {
+      console.error('Update chapter error:', error);
+      res.status(500).json({ error: 'Unable to update chapter.' });
+    }
+  },
+);
+
+app.delete(
+  '/api/chapters/:id',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    const chapterId = String(req.params['id'] ?? '').trim();
+    if (!chapterId) {
+      res.status(400).json({ error: 'Chapter ID is required.' });
+      return;
+    }
+    try {
+      const { tablesDB, databaseId } = getAdminAppwrite();
+      await tablesDB.deleteRow(databaseId, COLLECTIONS.textbookChapters, chapterId);
+      invalidateChapterCache();
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'chapter_deleted',
+        targetType: 'textbook_chapters',
+        targetId: chapterId,
+      });
+      res.json({ deleted: true, id: chapterId });
+    } catch (error) {
+      console.error('Delete chapter error:', error);
+      res.status(500).json({ error: 'Unable to delete chapter.' });
+    }
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Authenticated profile & preferences
@@ -1018,6 +1385,8 @@ async function prepareTutorContext(params: {
   ]);
   if (!chapter) return null;
 
+  const subjectName = normalizeSubjectName(chapter.subject);
+  const isMath = isMathSubject(subjectName);
   const teacherName = aiConfig.teacherName;
   const qm = params.questionMode;
   const startBriefBlock =
@@ -1025,7 +1394,7 @@ async function prepareTutorContext(params: {
       ? `
 CLASS START BRIEFING (Opening of class):
 - Greet ${studentName} warmly in clear, friendly English (leave replyMl empty).
-- Give a brief, child-friendly overview of what Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) is about: ${chapter.summary}
+- Give a brief, child-friendly overview of what ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) is about: ${chapter.summary}
 - Briefly explain what lesson she is going to teach today (starting at Step ${params.lessonStep}/10, covering: ${chapter.learningObjectives.slice(0, 3).join('; ')}).
 - Keep the spoken greeting + chapter brief + lesson plan warm and crisp (3–4 short English sentences) with 3 concise blackboard overview points, and invite ${studentName} to begin!`
       : '';
@@ -1034,12 +1403,16 @@ CLASS START BRIEFING (Opening of class):
     !params.isAutoStart && !qm?.active
       ? `
 LESSON MASTERY & PROGRESSION GATE:
-- Current lesson is Step ${params.lessonStep}/10 of Chapter ${chapter.chapterNumber}: "${chapter.title}".
-- NEVER mark lessonMastery.understood=true or lessonMastery.readyForNextStep=true unless ${studentName} has ACTUALLY proven they understand this step (by solving a check problem accurately or explaining the rule in their own words).
+- Current lesson is Step ${params.lessonStep}/10 of ${subjectName} Chapter ${chapter.chapterNumber}: "${chapter.title}".
+- NEVER mark lessonMastery.understood=true or lessonMastery.readyForNextStep=true unless ${studentName} has ACTUALLY proven they understand this step (by answering a check question accurately or explaining the concept in their own words).
 - If ${studentName} only says "yes", "ok", "understood", "next lesson", or clicks Check Understanding (${params.checkUnderstanding ? 'STUDENT REQUESTED NEXT-LESSON CHECK' : 'normal turn'}): ask ONE short, concrete check question about Step ${params.lessonStep} FIRST, and set lessonMastery: { understood: false, readyForNextStep: false, feedbackNote: "Asked understanding check question first" }.
 - If ${studentName} gave a wrong or incomplete answer: gently encourage them, clarify the exact mistake with a simpler Indian example, ask a follow-up check question, and keep lessonMastery.understood=false and lessonMastery.readyForNextStep=false.
 - ONLY when ${studentName} clearly answers correctly or explains the concept accurately: praise them warmly, confirm they have mastered Step ${params.lessonStep}, and set lessonMastery: { understood: true, readyForNextStep: true, feedbackNote: "Verified understanding of Step ${params.lessonStep}" }.`
       : '';
+
+  const doubtExampleStyle = isMath
+    ? 'visual Indian coins/mango grouping, place-value boxes, or small numbers first'
+    : 'a simple everyday Kerala/India example, short story, analogy, or visual comparison';
 
   const doubtBlock = qm?.active
     ? `
@@ -1051,9 +1424,9 @@ QUESTION / DOUBT MODE ACTIVE (Student raised hand mid-lesson):
 INTELLIGENT DOUBT CLEARING RULES:
 1. Understand children's spoken speech, imperfect grammar, or English/Malayalam mix gently without correcting their grammar.
 2. Isolate ONLY the exact micro-step or concept the student is confused about (do NOT re-read the whole chapter from start).
-3. If attemptCount > 1 or intentHint is "example", explain using a COMPLETELY DIFFERENT, simpler teaching method (visual Indian coins/mango grouping, place-value boxes, or small numbers first).
+3. If attemptCount > 1 or intentHint is "example", explain using a COMPLETELY DIFFERENT, simpler teaching method (${doubtExampleStyle}).
 4. If intentHint is "homework", guide them step-by-step with a hint rather than giving away the final homework answer directly.
-5. If off-topic (not maths or lesson related), kindly smile and redirect back to Chapter ${chapter.chapterNumber}: ${chapter.title} (set offTopicRedirected: true).
+5. If off-topic (not ${subjectName} or lesson related), kindly smile and redirect back to Chapter ${chapter.chapterNumber}: ${chapter.title} (set offTopicRedirected: true).
 6. If intentHint is "confirm_understood", celebrate warmly and ask if they are ready to resume Step ${qm.pausedStep ?? params.lessonStep} (set suggestedCheck: "ready_to_resume"). Otherwise check gently: "Did that part become clear?" (suggestedCheck: "ask_if_understood").`
     : '';
 
@@ -1066,10 +1439,14 @@ INTELLIGENT DOUBT CLEARING RULES:
           : 'Leave replyMl empty unless student seems confused.'
         : 'Leave replyMl empty.';
 
-  const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 maths teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
-Textbook: Revised Mathematics Made Easy – Class 5. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
+  const teachingExampleHint = isMath
+    ? 'Teach simply step-by-step using Indian examples (₹).'
+    : `Teach ${subjectName} clearly step-by-step using familiar Indian and Kerala daily-life examples.`;
+
+  const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 ${subjectName} teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
+Subject: ${subjectName}. Textbook: ${chapter.textbookTitle || getSubjectPreset(subjectName).defaultTextbook}. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
 Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
-Teach simply step-by-step using Indian examples (₹). Keep replies warm and crisp (${params.isAutoStart ? '2–3 short English sentences + 3 crisp blackboard points' : '1–2 short, clear sentences + 2–3 short blackboard steps'}) so voice plays fast.
+${teachingExampleHint} Keep replies warm and crisp (${params.isAutoStart ? '2–3 short English sentences + 3 crisp blackboard points' : '1–2 short, clear sentences + 2–3 short blackboard steps'}) so voice plays fast.
 Malayalam: ${malayalamLine}${startBriefBlock}${masteryBlock}${doubtBlock}`;
 
   const transcript = [...historyRes.rows]
@@ -2168,19 +2545,43 @@ app.get('/api/questions', requireAuth, async (req: AuthRequest, res: Response) =
   try {
     await ensureAppwriteSeedData();
     const { tablesDB, databaseId } = getAdminAppwrite();
-    const queries: string[] = [Query.limit(30)];
-    if (typeof req.query['chapterId'] === 'string' && req.query['chapterId'].trim()) {
-      queries.push(Query.equal('chapterId', req.query['chapterId'].trim()));
+    const queries: string[] = [Query.limit(40)];
+    const requestedChapterId =
+      typeof req.query['chapterId'] === 'string' && req.query['chapterId'].trim()
+        ? req.query['chapterId'].trim()
+        : '';
+    const requestedSubject =
+      typeof req.query['subject'] === 'string' && req.query['subject'].trim()
+        ? normalizeSubjectName(req.query['subject'])
+        : '';
+
+    let allowedChapterIds: Set<string> | null = null;
+    if (requestedChapterId) {
+      queries.push(Query.equal('chapterId', requestedChapterId));
+    } else if (requestedSubject) {
+      const chList = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
+        Query.limit(200),
+      ]);
+      allowedChapterIds = new Set(
+        chList.rows
+          .map((d) => mapChapterDoc(d as unknown as Record<string, unknown>))
+          .filter((c) => c.subject.toLowerCase() === requestedSubject.toLowerCase())
+          .map((c) => c.id),
+      );
+      queries[0] = Query.limit(120);
     }
     const diff = Number(req.query['difficulty']);
     if (Number.isInteger(diff) && diff >= 1 && diff <= 3) {
       queries.push(Query.equal('difficulty', diff));
     }
     const list = await tablesDB.listRows(databaseId, COLLECTIONS.quizQuestions, queries);
+    const filteredRows = allowedChapterIds
+      ? list.rows.filter((q) => allowedChapterIds!.has(String((q as unknown as Record<string, unknown>)['chapterId'] ?? '')))
+      : list.rows;
     res.json({
-      questions: list.rows.map((q) =>
-        mapQuestion(q as unknown as Record<string, unknown>, false),
-      ),
+      questions: filteredRows
+        .slice(0, 30)
+        .map((q) => mapQuestion(q as unknown as Record<string, unknown>, false)),
     });
   } catch (error) {
     console.error('Questions fetch error:', error);
@@ -2209,14 +2610,17 @@ app.post('/api/questions/generate', requireAuth, async (req: AuthRequest, res: R
       return;
     }
     const resolvedChapterId = chapter.id;
+    const subjectName = normalizeSubjectName(chapter.subject);
+    const isMath = isMathSubject(subjectName);
     const diffLabel = difficulty === 1 ? 'Easy' : difficulty === 2 ? 'Intermediate' : 'Advanced Challenge';
 
     const ai = getGeminiClient();
     const interaction = await ai.interactions.create({
       model: TUTOR_MODEL,
-      system_instruction:
-        'Generate accurate Grade 5 math multiple-choice questions using Indian daily-life contexts (INR ₹, kg, km, L). Verify every calculation carefully.',
-      input: `Generate exactly ${count} multiple-choice Grade 5 math questions for Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) at difficulty ${diffLabel}.`,
+      system_instruction: isMath
+        ? 'Generate accurate Grade 5 math multiple-choice questions using Indian daily-life contexts (INR ₹, kg, km, L). Verify every calculation carefully.'
+        : `Generate accurate Grade 5 ${subjectName} multiple-choice questions aligned with Indian school curriculum (Kerala context where helpful). Verify every fact and answer carefully.`,
+      input: `Generate exactly ${count} multiple-choice Grade 5 ${subjectName} questions for Chapter ${chapter.chapterNumber}: "${chapter.title}" (pp. ${chapter.startPage}–${chapter.endPage}) at difficulty ${diffLabel}. Topic summary: ${chapter.summary}`,
       generation_config: LOW_THINKING_CONFIG,
       store: false,
       response_format: {
@@ -2459,6 +2863,7 @@ app.get('/api/textbooks/uploads', requireAuth, async (_req: AuthRequest, res: Re
         return {
           id: String(d['$id']),
           title: String(d['title'] ?? ''),
+          subject: normalizeSubjectName(d['subject'] ? String(d['subject']) : DEFAULT_SUBJECT),
           materialType: String(d['materialType'] ?? 'textbook'),
           chapterId: d['chapterId'] ? String(d['chapterId']) : null,
           fileName: String(d['fileName'] ?? ''),
@@ -2490,6 +2895,7 @@ app.post(
     }
 
     const title = String(req.body?.title ?? file.originalname).trim().slice(0, 180);
+    const subject = normalizeSubjectName(typeof req.body?.subject === 'string' ? req.body.subject : DEFAULT_SUBJECT);
     const materialType = ['textbook', 'worksheet', 'exam_paper', 'school_note'].includes(
       String(req.body?.materialType ?? ''),
     )
@@ -2517,12 +2923,12 @@ app.post(
             generation_config: LOW_THINKING_CONFIG,
             store: false,
             system_instruction:
-              'Extract real Grade 5 math chapter info from the uploaded textbook file. Never invent missing text. Report blurry or unreadable pages in unreadablePages.',
+              `Extract real Grade 5 ${subject} chapter info from the uploaded textbook file. Never invent missing text. Report blurry or unreadable pages in unreadablePages.`,
             input: [
               { type: blockType, mime_type: file.mimetype, data: file.buffer.toString('base64') },
               {
                 type: 'text',
-                text: `Analyze this uploaded ${materialType} and return JSON with detectedChapterTitle, printedPages, summary, and unreadablePages.`,
+                text: `Analyze this uploaded ${subject} ${materialType} and return JSON with detectedChapterTitle, printedPages, summary, and unreadablePages.`,
               },
             ],
             response_format: {
@@ -2557,6 +2963,7 @@ app.post(
       const doc = await tablesDB.createRow(databaseId, COLLECTIONS.textbookUploads, ID.unique(), {
         uploadedByUserId: req.appUser!.id,
         title,
+        subject,
         materialType,
         chapterId,
         fileName: file.originalname.slice(0, 200),
@@ -2575,13 +2982,14 @@ app.post(
         action: 'textbook_uploaded',
         targetType: 'textbook_uploads',
         targetId: doc.$id,
-        details: { title, materialType, storageFileId: uploadedFile.$id },
+        details: { title, subject, materialType, storageFileId: uploadedFile.$id },
       });
 
       res.status(201).json({
         upload: {
           id: doc.$id,
           title,
+          subject,
           materialType,
           chapterId: chapterId || null,
           fileName: file.originalname,
@@ -2603,6 +3011,7 @@ app.post(
 const registerUploadSchema = z.object({
   storageFileId: z.string().trim().min(1).max(128),
   title: z.string().trim().min(1).max(180),
+  subject: z.string().trim().max(64).optional().default(DEFAULT_SUBJECT),
   materialType: z.enum(['textbook', 'worksheet', 'exam_paper', 'school_note']).default('textbook'),
   chapterId: z.string().trim().max(128).optional().default(''),
 });
@@ -2620,6 +3029,7 @@ app.post(
     }
 
     const { storageFileId, title, materialType, chapterId } = parsed.data;
+    const subject = normalizeSubjectName(parsed.data.subject);
     try {
       const { tablesDB, storage, databaseId, bucketId } = getAdminAppwrite();
       const storedFile = await storage.getFile(bucketId, storageFileId);
@@ -2650,12 +3060,12 @@ app.post(
             generation_config: LOW_THINKING_CONFIG,
             store: false,
             system_instruction:
-              'Extract real Grade 5 math chapter info from the uploaded textbook file. Never invent missing text. Report blurry or unreadable pages in unreadablePages.',
+              `Extract real Grade 5 ${subject} chapter info from the uploaded textbook file. Never invent missing text. Report blurry or unreadable pages in unreadablePages.`,
             input: [
               { type: blockType, mime_type: storedFile.mimeType, data: buffer.toString('base64') },
               {
                 type: 'text',
-                text: `Analyze this uploaded ${materialType} and return JSON with detectedChapterTitle, printedPages, summary, and unreadablePages.`,
+                text: `Analyze this uploaded ${subject} ${materialType} and return JSON with detectedChapterTitle, printedPages, summary, and unreadablePages.`,
               },
             ],
             response_format: {
@@ -2690,6 +3100,7 @@ app.post(
       const doc = await tablesDB.createRow(databaseId, COLLECTIONS.textbookUploads, ID.unique(), {
         uploadedByUserId: req.appUser!.id,
         title,
+        subject,
         materialType,
         chapterId,
         fileName: storedFile.name.slice(0, 200),
@@ -2708,13 +3119,14 @@ app.post(
         action: 'textbook_uploaded',
         targetType: 'textbook_uploads',
         targetId: doc.$id,
-        details: { title, materialType, storageFileId: storedFile.$id, direct: true },
+        details: { title, subject, materialType, storageFileId: storedFile.$id, direct: true },
       });
 
       res.status(201).json({
         upload: {
           id: doc.$id,
           title,
+          subject,
           materialType,
           chapterId: chapterId || null,
           fileName: storedFile.name,
@@ -3340,7 +3752,7 @@ app.get(
     try {
       const { tablesDB, databaseId } = getAdminAppwrite();
       const [chapters, settings, aiConfig, results] = await Promise.all([
-        tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [Query.limit(50)]),
+        tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [Query.limit(200)]),
         getGlobalSettings(),
         getActiveAiConfig(),
         tablesDB.listRows(databaseId, COLLECTIONS.quizResults, [Query.limit(200)]),

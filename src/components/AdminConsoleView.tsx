@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Download } from 'lucide-react';
+import { Download, Pencil, Plus, Trash2 } from 'lucide-react';
 import { authFetch, changeMyPassword } from '../lib/appwrite.ts';
+import { collectSubjects, getSubjectPreset } from '../lib/subjects.ts';
 import { resolveVoiceModel, VOICE_MODEL_OPTIONS } from '../lib/voice-models.ts';
 import type {
   AiConfig,
@@ -11,11 +12,13 @@ import type {
   TextbookChapter,
   UserRole,
 } from '../types.ts';
+import { ChapterEditorModal } from './ChapterEditorModal.tsx';
 
 interface AdminConsoleViewProps {
   currentUser: AppUser;
   chapters: TextbookChapter[];
   onSettingsUpdated: () => void;
+  onChaptersChanged?: () => void;
 }
 
 interface AuditLogRow {
@@ -27,9 +30,17 @@ interface AuditLogRow {
   createdAt: string;
 }
 
-export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: AdminConsoleViewProps) {
+export function AdminConsoleView({
+  currentUser,
+  chapters,
+  onSettingsUpdated,
+  onChaptersChanged,
+}: AdminConsoleViewProps) {
   const isSuperAdmin = currentUser.role === 'super_admin';
-  const [tab, setTab] = useState<'overview' | 'users' | 'ai' | 'settings' | 'homework' | 'audit'>('overview');
+  const [tab, setTab] = useState<'overview' | 'subjects' | 'users' | 'ai' | 'settings' | 'homework' | 'audit'>('overview');
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingChapter, setEditingChapter] = useState<TextbookChapter | null>(null);
+  const [chapterSubjectFilter, setChapterSubjectFilter] = useState('All');
   const [counts, setCounts] = useState({ users: 0, students: 0, quizzesCompleted: 0, uploads: 0, averageAccuracyPct: 0 });
   const [students, setStudents] = useState<StudentProfile[]>([]);
   const [recentActivity, setRecentActivity] = useState<LearningHistoryRow[]>([]);
@@ -267,6 +278,7 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
       <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 w-fit">
         {([
           ['overview', 'Monitoring'],
+          ['subjects', 'Subjects & Chapters'],
           ['users', 'Accounts & RBAC'],
           ['homework', 'Assign Homework'],
           ...(isSuperAdmin
@@ -663,6 +675,133 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
         </div>
       )}
 
+      {tab === 'subjects' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display font-semibold text-base">Subjects &amp; Chapters</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Add Science, English, Social Studies, Malayalam, Hindi, Computers, or any custom subject.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingChapter(null);
+                setEditorOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-teal-700 text-white hover:bg-teal-800"
+            >
+              <Plus className="w-4 h-4" />
+              Add Subject / Chapter
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setChapterSubjectFilter('All')}
+              className={`px-3 py-1 text-xs font-medium rounded-lg border ${
+                chapterSubjectFilter === 'All'
+                  ? 'bg-teal-700 text-white border-teal-700'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              All ({chapters.length})
+            </button>
+            {collectSubjects(chapters).map((subj) => {
+              const count = chapters.filter((c) => c.subject.toLowerCase() === subj.toLowerCase()).length;
+              return (
+                <button
+                  key={subj}
+                  type="button"
+                  onClick={() => setChapterSubjectFilter(subj)}
+                  className={`px-3 py-1 text-xs font-medium rounded-lg border ${
+                    chapterSubjectFilter.toLowerCase() === subj.toLowerCase()
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {subj} ({count})
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <th className="py-2.5 px-4 font-medium">Subject</th>
+                  <th className="py-2.5 px-3 font-medium">Ch.</th>
+                  <th className="py-2.5 px-3 font-medium">Title</th>
+                  <th className="py-2.5 px-3 font-medium">Pages</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {chapters
+                  .filter(
+                    (ch) =>
+                      chapterSubjectFilter === 'All' ||
+                      ch.subject.toLowerCase() === chapterSubjectFilter.toLowerCase(),
+                  )
+                  .map((ch) => (
+                    <tr key={ch.id}>
+                      <td className="py-2.5 px-4">
+                        <span
+                          className={`inline-block px-2 py-0.5 text-[11px] font-medium rounded-md border ${getSubjectPreset(ch.subject).badgeClass}`}
+                        >
+                          {ch.subject}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono-num text-xs">{ch.chapterNumber}</td>
+                      <td className="py-2.5 px-3 font-medium">{ch.title}</td>
+                      <td className="py-2.5 px-3 font-mono-num text-xs text-slate-500">
+                        {ch.startPage}–{ch.endPage}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingChapter(ch);
+                            setEditorOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Edit
+                        </button>
+                        {!ch.id.startsWith('ch-') && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await authFetch(`/api/chapters/${ch.id}`, {
+                                method: 'DELETE',
+                              });
+                              if (res.ok) {
+                                showNotice(`Deleted ${ch.subject} Chapter ${ch.chapterNumber}.`, 'success');
+                                onChaptersChanged?.();
+                              } else {
+                                const err = await res.json().catch(() => ({}));
+                                showNotice(err.error || 'Unable to delete chapter.', 'error');
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {tab === 'audit' && isSuperAdmin && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5 overflow-x-auto">
           <h2 className="font-display font-semibold text-base mb-3">Security & Audit Logs</h2>
@@ -690,6 +829,21 @@ export function AdminConsoleView({ currentUser, chapters, onSettingsUpdated }: A
           </table>
         </div>
       )}
+
+      <ChapterEditorModal
+        isOpen={editorOpen}
+        onClose={() => {
+          setEditorOpen(false);
+          setEditingChapter(null);
+        }}
+        existingChapters={chapters}
+        editingChapter={editingChapter}
+        defaultSubject={chapterSubjectFilter !== 'All' ? chapterSubjectFilter : 'Science'}
+        onSaved={(saved) => {
+          showNotice(`Saved ${saved.subject} Chapter ${saved.chapterNumber}: ${saved.title}.`, 'success');
+          onChaptersChanged?.();
+        }}
+      />
     </div>
   );
 }

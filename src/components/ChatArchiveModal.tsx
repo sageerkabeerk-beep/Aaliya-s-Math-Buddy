@@ -72,7 +72,7 @@ export function NewChatChapterModal({
                 <div>
                   <div className="flex items-center justify-between gap-2 text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
                     <span>
-                      Ch. {ch.chapterNumber} · pp. {ch.startPage}–{ch.endPage}
+                      {ch.subject} · Ch. {ch.chapterNumber} · pp. {ch.startPage}–{ch.endPage}
                     </span>
                     {isCurrent && (
                       <span className="font-sans font-semibold text-teal-700 dark:text-teal-300">

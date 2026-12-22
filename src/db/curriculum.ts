@@ -1410,3 +1410,234 @@ export const SUPPLEMENTARY_QUESTIONS_SEED: QuestionSeed[] = [
     sourceType: 'ai_supplementary',
   },
 ];
+
+export interface ExtraSubjectChapterSeed extends ChapterSeed {
+  id: string;
+  subject: string;
+  textbookTitle: string;
+  author: string;
+  publisher: string;
+}
+
+export const EXTRA_SUBJECT_CHAPTERS_SEED: ExtraSubjectChapterSeed[] = [
+  {
+    id: 'sci-1',
+    subject: 'Science',
+    chapterNumber: 1,
+    title: 'Parts of a Plant and Photosynthesis',
+    startPage: 1,
+    endPage: 12,
+    textbookTitle: 'Grade 5 Science Textbook',
+    author: 'School Curriculum',
+    publisher: 'The Oxford School, Trivandrum',
+    visualMode: 'concept',
+    summary:
+      'Explore roots, stems, leaves, flowers, and fruits, and discover how green leaves use sunlight, water, and carbon dioxide to prepare food for the plant.',
+    malayalamSummary:
+      'ചെടികളുടെ വേര്, തണ്ട്, ഇല, പൂവ്, കായ് എന്നിവയുടെ ധർമ്മങ്ങളും പ്രകാശസംശ്ലേഷണത്തിലൂടെ ഇലകൾ എങ്ങനെ ഭക്ഷണം ഉണ്ടാക്കുന്നു എന്നും പഠിക്കാം.',
+    learningObjectives: [
+      'Identify the main parts of a flowering plant and their functions.',
+      'Explain how leaves make food using sunlight, water, and air.',
+      'Compare taproots and fibrous roots using Kerala plants like mango and coconut.',
+      'Recognize why green plants are called producers.',
+    ],
+    keyDefinitions: [
+      {
+        term: 'Photosynthesis',
+        definitionEn: 'The process by which green leaves use sunlight, water, and carbon dioxide to make food and release oxygen.',
+        definitionMl: 'സൂര്യപ്രകാശവും വെള്ളവും കാർബൺ ഡയോക്സൈഡും ഉപയോഗിച്ച് പച്ച ഇലകൾ ഭക്ഷണം നിർമ്മിക്കുന്ന പ്രക്രിയ.',
+      },
+      {
+        term: 'Chlorophyll',
+        definitionEn: 'The green pigment in leaves that absorbs sunlight for making food.',
+        definitionMl: 'ഇലകൾക്ക് പച്ചനിറം നൽകുകയും സൂര്യപ്രകാശം ആഗിരണം ചെയ്യുകയും ചെയ്യുന്ന വർണ്ണവസ്തു.',
+      },
+      {
+        term: 'Stomata',
+        definitionEn: 'Tiny openings on the underside of leaves through which plants breathe.',
+        definitionMl: 'ഇലകളുടെ അടിഭാഗത്തുള്ള വാതകക്കൈമാറ്റത്തിനായുള്ള സൂക്ഷ്മ സുഷിരങ്ങൾ.',
+      },
+    ],
+    formulas: [
+      {
+        label: 'Photosynthesis Equation',
+        expression: 'Water + Carbon Dioxide + Sunlight → Food + Oxygen',
+        note: 'Happens inside green leaves containing chlorophyll.',
+      },
+    ],
+    workedExamples: [
+      {
+        title: 'Observe a Kerala Garden Plant',
+        pageRef: 'Activity 1.1',
+        problem: 'Compare the root of a coconut tree and a balsam (kashithumba) plant.',
+        steps: [
+          'Pull out a small grass or notice coconut roots spreading outward like fibres.',
+          'Observe how a mango or balsam plant has one thick main root growing deep down.',
+          'Connect root shape to how firmly each plant anchors in Kerala monsoon soil.',
+        ],
+        answer: 'Coconut and grass have fibrous roots; mango and balsam have taproots.',
+      },
+    ],
+  },
+  {
+    id: 'sci-2',
+    subject: 'Science',
+    chapterNumber: 2,
+    title: 'Force, Work and Simple Machines',
+    startPage: 13,
+    endPage: 24,
+    textbookTitle: 'Grade 5 Science Textbook',
+    author: 'School Curriculum',
+    publisher: 'The Oxford School, Trivandrum',
+    visualMode: 'concept',
+    summary:
+      'Learn how pushes and pulls move objects, what scientists mean by work, and how everyday simple machines like levers, pulleys, and ramps make tasks easier.',
+    malayalamSummary:
+      'തള്ളലും വലിക്കലും വഴി വസ്തുക്കളെ ചലിപ്പിക്കുന്ന ബലം, പ്രവൃത്തി, ലഘുയന്ത്രങ്ങൾ എന്നിവയെക്കുറിച്ച് ലളിതമായ ഉദാഹരണങ്ങളിലൂടെ പഠിക്കാം.',
+    learningObjectives: [
+      'Define force as a push or pull that changes motion or shape.',
+      'Understand when work is done in everyday situations.',
+      'Name common simple machines used at home and school.',
+      'Match real objects like a well pulley, knife, and ramp to their machine type.',
+    ],
+    keyDefinitions: [
+      {
+        term: 'Force',
+        definitionEn: 'A push or pull applied to an object that can start, stop, or change its direction.',
+        definitionMl: 'ഒരു വസ്തുവിന്റെ ചലനമോ ആകൃതിയോ മാറ്റാൻ കഴിയുന്ന തള്ളൽ അല്ലെങ്കിൽ വലി.',
+      },
+      {
+        term: 'Pulley',
+        definitionEn: 'A grooved wheel with a rope used to lift heavy objects easily, such as water from a Kerala well.',
+        definitionMl: 'കിണറ്റിൽ നിന്ന് വെള്ളം കോരാനും ഭാരം ഉയർത്താനും ഉപയോഗിക്കുന്ന ചക്രവും കയറും ചേർന്ന ലഘുയന്ത്രം.',
+      },
+    ],
+    formulas: [
+      {
+        label: 'When Is Work Done?',
+        expression: 'Work = Force applied × Object moves in that direction',
+        note: 'If a wall does not move when pushed, no scientific work is done.',
+      },
+    ],
+    workedExamples: [
+      {
+        title: 'Machines in a Trivandrum Home',
+        pageRef: 'Activity 2.1',
+        problem: 'Identify the simple machine used in a pair of scissors and a staircase ramp.',
+        steps: [
+          'Check how scissors pivot at the middle screw while squeezing handles.',
+          'Check how a sloping ramp helps roll a bicycle upward with less effort.',
+        ],
+        answer: 'Scissors are a lever (with wedge blades); a ramp is an inclined plane.',
+      },
+    ],
+  },
+  {
+    id: 'mal-1',
+    subject: 'Malayalam',
+    chapterNumber: 1,
+    title: 'മലയാള ഭാഷയും അക്ഷരമാലയും (Reading & Letters)',
+    startPage: 1,
+    endPage: 14,
+    textbookTitle: 'Grade 5 Malayalam Textbook',
+    author: 'School Curriculum',
+    publisher: 'The Oxford School, Trivandrum',
+    visualMode: 'concept',
+    summary:
+      'Build confident Malayalam reading and pronunciation with vowels (സ്വരങ്ങൾ), consonants (വ്യഞ്ജനങ്ങൾ), chillu letters (ചില്ലക്ഷരങ്ങൾ), and short everyday sentences.',
+    malayalamSummary:
+      'സ്വരങ്ങൾ, വ്യഞ്ജനങ്ങൾ, ചില്ലക്ഷരങ്ങൾ എന്നിവ ശരിയായ ഉച്ചാരണത്തോടെ പഠിക്കുകയും ചെറിയ മലയാള വാക്യങ്ങൾ വായിക്കാൻ ശീലിക്കുകയും ചെയ്യാം.',
+    learningObjectives: [
+      'Read and pronounce Malayalam vowels and consonants clearly.',
+      'Identify the five common chillu letters (ൺ, ൻ, ർ, ൽ, ൾ).',
+      'Form simple, meaningful Malayalam sentences from familiar words.',
+      'Build confidence speaking polite Malayalam greetings.',
+    ],
+    keyDefinitions: [
+      {
+        term: 'സ്വരങ്ങൾ (Vowels)',
+        definitionEn: 'Independent vowel sounds in Malayalam that can be pronounced on their own (അ, ആ, ഇ, ഈ...).',
+        definitionMl: 'മറ്റക്ഷരങ്ങളുടെ സഹായമില്ലാതെ സ്വതന്ത്രമായി ഉച്ചരിക്കാൻ കഴിയുന്ന അക്ഷരങ്ങൾ.',
+      },
+      {
+        term: 'ചില്ലക്ഷരങ്ങൾ (Chillu Letters)',
+        definitionEn: 'Special consonant endings pronounced without a following vowel sound: ൺ, ൻ, ർ, ൽ, ൾ.',
+        definitionMl: 'സ്വരസഹായമില്ലാതെ അവസാനിക്കുന്ന പ്രത്യേക അക്ഷരങ്ങൾ: ൺ, ൻ, ർ, ൽ, ൾ.',
+      },
+    ],
+    formulas: [
+      {
+        label: 'Common Everyday Greeting',
+        expression: 'നമസ്കാരം! എങ്ങനെയുണ്ട്? (Namaskaram! How are you?)',
+        note: 'Practice saying this warmly to teachers and elders.',
+      },
+    ],
+    workedExamples: [
+      {
+        title: 'Spot the Chillu Letter',
+        pageRef: 'പാഠം 1.1',
+        problem: 'Find the chillu letter in each word: അവൻ, കപ്പൽ, പാൽ.',
+        steps: [
+          'Say അവൻ slowly — it ends with the sound ൻ.',
+          'Say കപ്പൽ slowly — it ends with the sound ൽ.',
+          'Say പാൽ slowly — it ends with the sound ൽ.',
+        ],
+        answer: 'ൻ (അവൻ), ൽ (കപ്പൽ), ൽ (പാൽ).',
+      },
+    ],
+  },
+  {
+    id: 'mal-2',
+    subject: 'Malayalam',
+    chapterNumber: 2,
+    title: 'കേരളത്തിന്റെ പ്രകൃതിയും കഥകളും (Nature & Stories)',
+    startPage: 15,
+    endPage: 26,
+    textbookTitle: 'Grade 5 Malayalam Textbook',
+    author: 'School Curriculum',
+    publisher: 'The Oxford School, Trivandrum',
+    visualMode: 'concept',
+    summary:
+      'Enjoy simple Grade 5 Malayalam vocabulary and short story reading about Kerala backwaters, monsoon rain, coconut trees, and kindness toward nature.',
+    malayalamSummary:
+      'കേരളത്തിലെ കായലുകളും മഴയും തെങ്ങുകളും പ്രകൃതിസ്നേഹവും ഉൾക്കൊള്ളുന്ന ചെറിയ കഥകളിലൂടെ പുതിയ മലയാള പദങ്ങൾ പഠിക്കാം.',
+    learningObjectives: [
+      'Read a short paragraph about Kerala nature and answer simple questions.',
+      'Learn useful Malayalam nouns for trees, rivers, rain, and birds.',
+      'Write two short sentences describing a rainy day in Trivandrum.',
+    ],
+    keyDefinitions: [
+      {
+        term: 'കായൽ (Backwater)',
+        definitionEn: 'Calm inland water bodies connected to the sea, famous across Kerala.',
+        definitionMl: 'കടലുമായി ചേർന്നുനിൽക്കുന്ന കേരളത്തിലെ ശാന്തമായ ജലാശയങ്ങൾ.',
+      },
+      {
+        term: 'മഴവില്ല് (Rainbow)',
+        definitionEn: 'The seven-coloured arc seen in the sky when sunlight shines through rain.',
+        definitionMl: 'മഴയും വെയിലും ഒന്നിക്കുമ്പോൾ ആകാശത്ത് കാണുന്ന ഏഴ് നിറങ്ങളുള്ള വില്ല്.',
+      },
+    ],
+    formulas: [
+      {
+        label: 'Simple Sentence Pattern',
+        expression: 'ആര്/എന്ത് + എന്ത് ചെയ്യുന്നു (Subject + Action)',
+        note: 'Example: മയിൽ നൃത്തം ചെയ്യുന്നു (The peacock dances).',
+      },
+    ],
+    workedExamples: [
+      {
+        title: 'Build a Short Sentence',
+        pageRef: 'പാഠം 2.1',
+        problem: 'Join the words മഴ, പെയ്യുന്നു to make a simple Malayalam sentence.',
+        steps: [
+          'Pick the noun: മഴ (rain).',
+          'Add the action word: പെയ്യുന്നു (is falling).',
+          'Read aloud smoothly: ഇന്ന് നല്ല മഴ പെയ്യുന്നു.',
+        ],
+        answer: 'ഇന്ന് നല്ല മഴ പെയ്യുന്നു. (It is raining nicely today.)',
+      },
+    ],
+  },
+];
+

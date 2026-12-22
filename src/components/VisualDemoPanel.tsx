@@ -1,11 +1,20 @@
 import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from 'lucide-react';
-import { GENERATED_IMAGES, type WorkedExample } from '../types.ts';
+import { isMathSubject } from '../lib/subjects.ts';
+import {
+  GENERATED_IMAGES,
+  type DefinitionItem,
+  type WorkedExample,
+} from '../types.ts';
 
 interface VisualDemoPanelProps {
+  subject?: string;
   visualMode: string;
   chapterTitle: string;
   chapterNumber?: number;
+  summary?: string;
+  learningObjectives?: string[];
+  keyDefinitions?: DefinitionItem[];
   workedExamples?: WorkedExample[];
   reducedMotion?: boolean;
 }
@@ -60,12 +69,17 @@ function formatIntl(n: number): string {
 }
 
 export function VisualDemoPanel({
+  subject = 'Mathematics',
   visualMode,
   chapterTitle,
   chapterNumber,
+  summary = '',
+  learningObjectives = [],
+  keyDefinitions = [],
   workedExamples = [],
   reducedMotion = false,
 }: VisualDemoPanelProps) {
+  const isMath = isMathSubject(subject);
   const [playing, setPlaying] = useState(false);
 
   // Interactive parameters across visualizers
@@ -1255,7 +1269,71 @@ export function VisualDemoPanel({
     );
   };
 
+  const renderConceptExplorer = () => (
+    <div className="space-y-4">
+      <div className="p-4 rounded-xl bg-teal-50/70 dark:bg-teal-950/25 border border-teal-200 dark:border-teal-800">
+        <div className="text-[11px] font-semibold uppercase tracking-wide text-teal-800 dark:text-teal-300 mb-1">
+          {subject} · Chapter Overview
+        </div>
+        <p className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed">
+          {summary || `Explore key ideas, vocabulary, and examples for ${chapterTitle}.`}
+        </p>
+      </div>
+
+      {learningObjectives.length > 0 && (
+        <div className="space-y-2">
+          <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+            What We Will Learn
+          </h4>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {learningObjectives.map((obj, idx) => (
+              <div
+                key={idx}
+                className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/80 text-xs text-slate-700 dark:text-slate-200"
+              >
+                <span className="w-5 h-5 rounded-full bg-teal-700 text-white font-semibold flex items-center justify-center shrink-0">
+                  {idx + 1}
+                </span>
+                <span className="leading-relaxed">{obj}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {keyDefinitions.length > 0 && (
+        <div className="space-y-2">
+          <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+            Key Terms &amp; Meanings
+          </h4>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {keyDefinitions.map((def) => (
+              <div
+                key={def.term}
+                className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+              >
+                <div className="text-xs font-semibold text-teal-800 dark:text-teal-300">
+                  {def.term}
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
+                  {def.definitionEn}
+                </p>
+                {def.definitionMl && (
+                  <p className="text-[11px] font-malayalam text-slate-500 dark:text-slate-400 mt-1">
+                    {def.definitionMl}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
   const content = (() => {
+    if (!isMath || visualMode === 'concept') return renderConceptExplorer();
+
     if (chapterNumber === 1) return renderPlaceValueHouse();
     if (chapterNumber === 2) return renderRomanBuilder();
     if (chapterNumber === 3) return renderAddSubVisual();

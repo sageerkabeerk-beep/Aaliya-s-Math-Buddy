@@ -34,6 +34,7 @@ import {
   saveLessonRecoverySnapshot,
   type DesktopPreferences,
 } from '../lib/desktop-bridge.ts';
+import { collectSubjects } from '../lib/subjects.ts';
 import {
   cleanTextForSpeech,
   pickPreferredBrowserVoice,
@@ -56,6 +57,8 @@ import {
 import { Classroom3D, type TeacherExpression } from './Classroom3D.tsx';
 import { VisualDemoPanel } from './VisualDemoPanel.tsx';
 import { ScratchpadCanvas } from './ScratchpadCanvas.tsx';
+import { FlashcardsPanel } from './FlashcardsPanel.tsx';
+import { VideoLessonPlayer } from './VideoLessonPlayer.tsx';
 import { ArchiveChatsModal, NewChatChapterModal } from './ChatArchiveModal.tsx';
 import { QuestionModePanel } from './QuestionModePanel.tsx';
 import { DesktopClassroomControlsModal } from './DesktopClassroomControlsModal.tsx';
@@ -160,7 +163,7 @@ export function ClassroomView({
     `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
     ...(activeChapter.learningObjectives.slice(0, 2)),
   ]);
-  const [activeTab, setActiveTab] = useState<'visual' | 'scratchpad'>('visual');
+  const [activeTab, setActiveTab] = useState<'visual' | 'scratchpad' | 'flashcards' | 'video'>('visual');
   const [attachedPhoto, setAttachedPhoto] = useState<{
     base64: string;
     mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
@@ -536,7 +539,7 @@ export function ClassroomView({
 
     const chapterOverview = activeChapter.summary;
     const lessonGoals = activeChapter.learningObjectives.slice(0, 3).join('; ');
-    const openingPrompt = `Greet ${studentName} warmly in English, briefly explain what Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}) is about (${chapterOverview}), brief ${studentName} on the lesson you are going to take today (${lessonGoals || 'Step 1: Introduction and core concept'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question to begin!`;
+    const openingPrompt = `Greet ${studentName} warmly in English, briefly explain what ${activeChapter.subject} Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" (Pages ${activeChapter.startPage}–${activeChapter.endPage}) is about (${chapterOverview}), brief ${studentName} on the lesson you are going to take today (${lessonGoals || 'Step 1: Introduction and core concept'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question to begin!`;
     await streamTutorTurn({
       chapter: activeChapter,
       message: openingPrompt,
@@ -577,7 +580,7 @@ export function ClassroomView({
       return;
     }
 
-    const continuePrompt = `Greet ${studentName} warmly in English, briefly remind them what Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" is about (${activeChapter.summary}), brief them on today's lesson at Step ${savedStep} of 10 (${stepLabel}), and start teaching with a simple Indian example and one question!`;
+    const continuePrompt = `Greet ${studentName} warmly in English, briefly remind them what ${activeChapter.subject} Chapter ${activeChapter.chapterNumber}: "${activeChapter.title}" is about (${activeChapter.summary}), brief them on today's lesson at Step ${savedStep} of 10 (${stepLabel}), and start teaching with a simple Indian example and one question!`;
     await streamTutorTurn({
       chapter: activeChapter,
       message: continuePrompt,
@@ -1639,7 +1642,7 @@ export function ClassroomView({
 
     return {
       grade: 'Grade 5',
-      subject: 'Mathematics',
+      subject: activeChapter.subject || 'Mathematics',
       chapterId: activeChapter.id,
       chapterNumber: activeChapter.chapterNumber,
       chapterTitle: activeChapter.title,
@@ -2104,7 +2107,7 @@ export function ClassroomView({
     ]);
 
     const lessonGoals = chapter.learningObjectives.slice(0, 3).join('; ');
-    const openingPrompt = `Greet ${studentName} warmly in English to re-study Chapter ${chapter.chapterNumber}: "${chapter.title}" (Pages ${chapter.startPage}–${chapter.endPage}), briefly introduce what this chapter covers (${chapter.summary}), brief ${studentName} on today's Step 1 lesson (${lessonGoals || 'core concepts and Indian examples'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question!`;
+    const openingPrompt = `Greet ${studentName} warmly in English to re-study ${chapter.subject} Chapter ${chapter.chapterNumber}: "${chapter.title}" (Pages ${chapter.startPage}–${chapter.endPage}), briefly introduce what this chapter covers (${chapter.summary}), brief ${studentName} on today's Step 1 lesson (${lessonGoals || 'core concepts and Indian examples'}), write 3 crisp overview points on the blackboard, and ask one friendly warm-up question!`;
     await streamTutorTurn({
       chapter,
       message: openingPrompt,
@@ -2347,7 +2350,7 @@ export function ClassroomView({
         const lessonBrief = chapter.learningObjectives[0]
           ? `In today's lesson, we will start with ${chapter.learningObjectives[0].toLowerCase()}.`
           : `Today we will explore Step ${lessonStep} together step by step.`;
-        const fallbackIntro = `Hello ${studentName}! Welcome to our maths class on Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.summary} ${lessonBrief} Are you ready to begin?`;
+        const fallbackIntro = `Hello ${studentName}! Welcome to our ${chapter.subject || 'Mathematics'} class on Chapter ${chapter.chapterNumber}: ${chapter.title} (Pages ${chapter.startPage}–${chapter.endPage}). ${chapter.summary} ${lessonBrief} Are you ready to begin?`;
         applyFinalReply({
           replyEn: fallbackIntro,
           replyMl: '',
@@ -2553,13 +2556,76 @@ export function ClassroomView({
     rec.start();
   };
 
+  const coreSubjects = ['Mathematics', 'Science', 'Malayalam'];
+  const quickSwitchSubjects = Array.from(
+    new Set([
+      ...coreSubjects,
+      ...collectSubjects(chapters),
+    ]),
+  );
+
+  const handleQuickSwitchSubject = (nextSubject: string) => {
+    const subjectChapters = chapters.filter(
+      (c) => c.subject.toLowerCase() === nextSubject.toLowerCase(),
+    );
+    if (subjectChapters.length === 0) return;
+    // Prefer the most recently accessed chapter in that subject, otherwise Chapter 1
+    const withProgress = subjectChapters
+      .map((ch) => ({
+        ch,
+        prog: progress.find((p) => p.chapterId === ch.id),
+      }))
+      .filter((item) => item.prog);
+    withProgress.sort((a, b) =>
+      String(b.prog?.lastAccessedAt ?? '').localeCompare(String(a.prog?.lastAccessedAt ?? '')),
+    );
+    const target = withProgress[0]?.ch ?? subjectChapters[0]!;
+    if (target.id !== activeChapter.id) {
+      onSelectChapter(target);
+    }
+  };
+
   return (
     <div className="space-y-2.5">
+      {/* Quick-switch subject dropdown bar right above the classroom view */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29]">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label
+            htmlFor="classroom-subject-switch"
+            className="text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap"
+          >
+            Subject
+          </label>
+          <select
+            id="classroom-subject-switch"
+            value={activeChapter.subject}
+            onChange={(e) => handleQuickSwitchSubject(e.target.value)}
+            aria-label="Quick-switch subject"
+            className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-teal-600/40 dark:border-teal-500/40 bg-teal-50/70 dark:bg-teal-950/30 text-teal-900 dark:text-teal-200 focus:outline-none focus:ring-2 focus:ring-teal-500/40 cursor-pointer"
+          >
+            {quickSwitchSubjects.map((subj) => {
+              const count = chapters.filter(
+                (c) => c.subject.toLowerCase() === subj.toLowerCase(),
+              ).length;
+              return (
+                <option key={subj} value={subj} disabled={count === 0}>
+                  {subj === 'Malayalam' ? 'Malayalam (മലയാളം)' : subj}
+                  {count > 0 ? ` (${count})` : ' — No chapters yet'}
+                </option>
+              );
+            })}
+          </select>
+        </div>
+        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+          Switch instantly between Mathematics, Science &amp; Malayalam
+        </span>
+      </div>
+
       {/* Compact chapter selector & workspace bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
         <div className="min-w-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
           <h1 className="font-display text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-50 truncate">
-            Ch. {activeChapter.chapterNumber}: {activeChapter.title}
+            {activeChapter.subject} · Ch. {activeChapter.chapterNumber}: {activeChapter.title}
           </h1>
           <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
             Pages {activeChapter.startPage}–{activeChapter.endPage}
@@ -2575,11 +2641,13 @@ export function ClassroomView({
             aria-label="Choose chapter"
             className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 max-w-[230px]"
           >
-            {chapters.map((c) => (
-              <option key={c.id} value={c.id}>
-                Ch. {c.chapterNumber}: {c.title}
-              </option>
-            ))}
+            {chapters
+              .filter((c) => c.subject.toLowerCase() === activeChapter.subject.toLowerCase())
+              .map((c) => (
+                <option key={c.id} value={c.id}>
+                  Ch. {c.chapterNumber}: {c.title}
+                </option>
+              ))}
           </select>
           <button
             type="button"
@@ -2715,45 +2783,89 @@ export function ClassroomView({
           {/* Bottom-left: Interactive Visual Example & Student Blackboard (always visible, scrolls internally) */}
           <div className="flex flex-col lg:flex-[50] lg:min-h-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] overflow-hidden">
             <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 shrink-0">
-              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 w-fit">
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 overflow-x-auto max-w-full">
                 <button
                   type="button"
                   onClick={() => setActiveTab('visual')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     activeTab === 'visual'
                       ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  Interactive Visual Demo
+                  Visual Demo
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveTab('scratchpad')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     activeTab === 'scratchpad'
                       ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  Student Blackboard
+                  Blackboard
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('flashcards')}
+                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'flashcards'
+                      ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Flashcards
+                  {activeChapter.keyDefinitions.length + activeChapter.formulas.length > 0 && (
+                    <span className="ml-1 text-[10px] font-mono-num text-teal-700 dark:text-teal-400">
+                      ({activeChapter.keyDefinitions.length + activeChapter.formulas.length})
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('video')}
+                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'video'
+                      ? 'bg-white dark:bg-[#151E29] text-slate-900 dark:text-slate-100 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Video Lesson
                 </button>
               </div>
-              <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                Ch. {activeChapter.chapterNumber} visual aid
+              <span className="hidden xl:inline text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {activeTab === 'flashcards'
+                  ? `Ch. ${activeChapter.chapterNumber} flashcards`
+                  : activeTab === 'video'
+                    ? `Ch. ${activeChapter.chapterNumber} animated video`
+                    : `Ch. ${activeChapter.chapterNumber} visual aid`}
               </span>
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-2.5">
               {activeTab === 'visual' ? (
                 <VisualDemoPanel
+                  subject={activeChapter.subject}
                   visualMode={activeChapter.visualMode}
                   chapterTitle={activeChapter.title}
                   chapterNumber={activeChapter.chapterNumber}
+                  summary={activeChapter.summary}
+                  learningObjectives={activeChapter.learningObjectives}
+                  keyDefinitions={activeChapter.keyDefinitions}
                   workedExamples={activeChapter.workedExamples}
                   reducedMotion={reducedMotion}
                 />
-              ) : (
+              ) : activeTab === 'scratchpad' ? (
                 <ScratchpadCanvas />
+              ) : activeTab === 'flashcards' ? (
+                <FlashcardsPanel chapter={activeChapter} compact />
+              ) : (
+                <VideoLessonPlayer
+                  chapter={activeChapter}
+                  compact
+                  voiceId={selectedVoiceId}
+                  reducedMotion={reducedMotion || desktopPrefs.lowPerfGraphics}
+                />
               )}
             </div>
           </div>

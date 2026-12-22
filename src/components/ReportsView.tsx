@@ -18,6 +18,7 @@ import type {
   StudentProgressRow,
   TextbookChapter,
 } from '../types.ts';
+import { StreakFlameBadge } from './StreakFlameBadge.tsx';
 
 export function ReportsView() {
   const [loading, setLoading] = useState(true);
@@ -101,13 +102,25 @@ export function ReportsView() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
-        <div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Parent & Student Progress Report · The Oxford School, Trivandrum
-          </p>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold mt-0.5">
-            {activeStudent ? `${activeStudent.fullName}'s Progress` : 'Learning Reports'}
-          </h1>
+        <div className="flex flex-wrap items-center gap-3">
+          <div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Parent & Student Progress Report · The Oxford School, Trivandrum
+            </p>
+            <h1 className="font-display text-2xl sm:text-3xl font-semibold mt-0.5">
+              {activeStudent ? `${activeStudent.fullName}'s Progress` : 'Learning Reports'}
+            </h1>
+          </div>
+          {activeStudent && (
+            <div className="no-print">
+              <StreakFlameBadge
+                streakDays={activeStudent.streakDays}
+                studentName={activeStudent.fullName}
+                size="md"
+                align="left"
+              />
+            </div>
+          )}
         </div>
         <div className="flex items-center gap-2 no-print">
           {students.length > 1 && (

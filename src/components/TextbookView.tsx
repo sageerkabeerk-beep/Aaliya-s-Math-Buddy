@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, ExternalLink, FileUp, Search } from 'lucide-react';
+import { BookOpen, ExternalLink, FileUp, Layers, Pencil, PlayCircle, Plus, Search } from 'lucide-react';
 import { authFetch, isAppwriteClientConfigured, uploadTextbookFileDirect } from '../lib/appwrite.ts';
+import {
+  collectSubjects,
+  DEFAULT_SUBJECT,
+  getSubjectPreset,
+  isMathSubject,
+} from '../lib/subjects.ts';
 import {
   TEXTBOOK_AUTHOR,
   TEXTBOOK_PDF_URL,
@@ -15,15 +21,27 @@ import {
   type TextbookChapter,
   type TextbookUploadRow,
 } from '../types.ts';
+import { ChapterEditorModal } from './ChapterEditorModal.tsx';
+import { FlashcardsPanel } from './FlashcardsPanel.tsx';
+import { VideoLessonPlayer } from './VideoLessonPlayer.tsx';
 
 interface TextbookViewProps {
   chapters: TextbookChapter[];
   progress: StudentProgressRow[];
   user: AppUser | null;
   onOpenInClassroom: (chapter: TextbookChapter) => void;
+  onChaptersChanged?: (createdOrUpdated?: TextbookChapter) => void;
 }
 
-export function TextbookView({ chapters, progress, user, onOpenInClassroom }: TextbookViewProps) {
+export function TextbookView({
+  chapters,
+  progress,
+  user,
+  onOpenInClassroom,
+  onChaptersChanged,
+}: TextbookViewProps) {
+  const subjects = collectSubjects(chapters);
+  const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<TextbookChapter | null>(chapters[0] ?? null);
   const [uploads, setUploads] = useState<TextbookUploadRow[]>([]);
@@ -31,8 +49,13 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
   const [uploadPct, setUploadPct] = useState<number>(0);
   const [uploadMsg, setUploadMsg] = useState('');
   const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadSubject, setUploadSubject] = useState<string>(DEFAULT_SUBJECT);
   const [materialType, setMaterialType] = useState<'textbook' | 'worksheet' | 'exam_paper' | 'school_note'>('textbook');
   const [bucketId, setBucketId] = useState('textbooks');
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingChapter, setEditingChapter] = useState<TextbookChapter | null>(null);
+  const [showFlashcards, setShowFlashcards] = useState(false);
+  const [showVideoLesson, setShowVideoLesson] = useState(false);
 
   const isAdmin = user?.role === 'super_admin' || user?.role === 'admin';
 
@@ -56,14 +79,30 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
   }, [user]);
 
   const filtered = chapters.filter((ch) => {
+    if (selectedSubject !== 'All' && ch.subject.toLowerCase() !== selectedSubject.toLowerCase()) {
+      return false;
+    }
     const q = search.trim().toLowerCase();
     if (!q) return true;
     return (
       ch.title.toLowerCase().includes(q) ||
       ch.summary.toLowerCase().includes(q) ||
+      ch.subject.toLowerCase().includes(q) ||
       String(ch.chapterNumber).includes(q)
     );
   });
+
+  useEffect(() => {
+    if (filtered.length > 0 && (!selected || !filtered.some((c) => c.id === selected.id))) {
+      setSelected(filtered[0]!);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSubject, chapters.length]);
+
+  useEffect(() => {
+    setShowFlashcards(false);
+    setShowVideoLesson(false);
+  }, [selected?.id]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -92,6 +131,7 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
             body: JSON.stringify({
               storageFileId: uploaded.$id,
               title: effectiveTitle,
+              subject: uploadSubject,
               materialType,
               chapterId: selected ? String(selected.id) : '',
             }),
@@ -104,6 +144,7 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
             const formData = new FormData();
             formData.append('file', file);
             formData.append('title', effectiveTitle);
+            formData.append('subject', uploadSubject);
             formData.append('materialType', materialType);
             if (selected) formData.append('chapterId', String(selected.id));
             const res = await authFetch('/api/textbooks/upload', { method: 'POST', body: formData });
@@ -126,6 +167,7 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
         const formData = new FormData();
         formData.append('file', file);
         formData.append('title', effectiveTitle);
+        formData.append('subject', uploadSubject);
         formData.append('materialType', materialType);
         if (selected) formData.append('chapterId', String(selected.id));
         const res = await authFetch('/api/textbooks/upload', { method: 'POST', body: formData });
@@ -154,34 +196,84 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <div className="lg:col-span-8 flex flex-col justify-center">
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            {TEXTBOOK_TITLE} · {TEXTBOOK_AUTHOR} · {TEXTBOOK_PUBLISHER}
+            {selectedSubject === 'All'
+              ? `${subjects.join(' · ')} · ${TEXTBOOK_PUBLISHER}`
+              : `${selectedSubject} · ${getSubjectPreset(selectedSubject).defaultTextbook}`}
           </p>
           <h1 className="font-display text-3xl font-semibold text-slate-900 dark:text-slate-50 mt-1">
             Digital Textbook Knowledge Base
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-300 mt-2 max-w-2xl leading-relaxed">
-            All {chapters.length || 17} chapters match the textbook&apos;s exact Contents index and printed page numbers (pp. 5–200). Chapters 1–9 (pp. 5–106) include full details, rules, and worked examples from the attached PDF; Chapters 10–17 (pp. 107–200) are index-aligned study aids pending upload.
+            Browse all {chapters.length} chapters across {subjects.length} subject{subjects.length === 1 ? '' : 's'}. Mathematics Chapters 1–9 (pp. 5–106) include full textbook details and worked examples; admins can add new subjects and chapters anytime.
           </p>
-          <div className="flex flex-wrap items-center gap-3 mt-4">
+          <div className="flex flex-wrap items-center gap-2 mt-4">
+            <button
+              type="button"
+              onClick={() => setSelectedSubject('All')}
+              className={`px-3 py-1 text-xs font-medium rounded-lg border transition-colors ${
+                selectedSubject === 'All'
+                  ? 'bg-teal-700 text-white border-teal-700'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              All Subjects ({chapters.length})
+            </button>
+            {subjects.map((subj) => {
+              const count = chapters.filter((c) => c.subject.toLowerCase() === subj.toLowerCase()).length;
+              return (
+                <button
+                  key={subj}
+                  type="button"
+                  onClick={() => {
+                    setSelectedSubject(subj);
+                    setUploadSubject(subj);
+                  }}
+                  className={`px-3 py-1 text-xs font-medium rounded-lg border transition-colors ${
+                    selectedSubject.toLowerCase() === subj.toLowerCase()
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {subj} ({count})
+                </button>
+              );
+            })}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingChapter(null);
+                  setEditorOpen(true);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg border border-dashed border-teal-600 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/30"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add Subject / Chapter
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-3 mt-3">
             <div className="relative flex-1 min-w-[220px] max-w-md">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search chapter name, number, or topic..."
+                placeholder="Search subject, chapter name, or topic..."
                 className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29]"
               />
             </div>
-            <a
-              href={TEXTBOOK_PDF_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg border border-teal-700/40 text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 hover:bg-teal-100 dark:hover:bg-teal-900/40 whitespace-nowrap"
-            >
-              <ExternalLink className="w-4 h-4" />
-              Open Textbook PDF (Ch. 1–9)
-            </a>
+            {(selectedSubject === 'All' || isMathSubject(selectedSubject)) && (
+              <a
+                href={TEXTBOOK_PDF_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg border border-teal-700/40 text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 hover:bg-teal-100 dark:hover:bg-teal-900/40 whitespace-nowrap"
+              >
+                <ExternalLink className="w-4 h-4" />
+                Open Maths PDF (Ch. 1–9)
+              </a>
+            )}
           </div>
         </div>
         <div className="lg:col-span-4">
@@ -218,10 +310,12 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
                     {ch.chapterNumber}. {ch.title}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                    Pages {ch.startPage}–{ch.endPage}
-                    {ch.chapterNumber <= TEXTBOOK_UPLOADED_THROUGH_CHAPTER
-                      ? ' · From PDF'
-                      : ' · PDF pending'}
+                    {ch.subject} · Pages {ch.startPage}–{ch.endPage}
+                    {isMathSubject(ch.subject)
+                      ? ch.chapterNumber <= TEXTBOOK_UPLOADED_THROUGH_CHAPTER
+                        ? ' · From PDF'
+                        : ' · PDF pending'
+                      : ''}
                     {p ? ` · ${p.completionPct}% complete` : ''}
                   </div>
                 </div>
@@ -237,22 +331,118 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
               <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
                 <div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                    Chapter {selected.chapterNumber} · Pages {selected.startPage}–{selected.endPage}
-                    {selected.chapterNumber <= TEXTBOOK_UPLOADED_THROUGH_CHAPTER
-                      ? ' · Sourced from attached PDF'
-                      : ' · Index-aligned study aid (PDF pending)'}
+                    {selected.subject} · Chapter {selected.chapterNumber} · Pages {selected.startPage}–{selected.endPage}
+                    {isMathSubject(selected.subject)
+                      ? selected.chapterNumber <= TEXTBOOK_UPLOADED_THROUGH_CHAPTER
+                        ? ' · Sourced from attached PDF'
+                        : ' · Index-aligned study aid (PDF pending)'
+                      : ` · ${selected.textbookTitle || TEXTBOOK_TITLE}`}
                   </div>
                   <h2 className="font-display text-2xl font-semibold mt-1">{selected.title}</h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onOpenInClassroom(selected)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap"
-                >
-                  <BookOpen className="w-4 h-4" />
-                  Teach in Classroom
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingChapter(selected);
+                        setEditorOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      Edit
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowVideoLesson((v) => {
+                        const next = !v;
+                        if (next) setShowFlashcards(false);
+                        return next;
+                      });
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                      showVideoLesson
+                        ? 'border-teal-700 bg-teal-800 text-white hover:bg-teal-900'
+                        : 'border-teal-300 dark:border-teal-700/70 text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 hover:bg-teal-100 dark:hover:bg-teal-900/40'
+                    }`}
+                  >
+                    <PlayCircle className="w-4 h-4" />
+                    {showVideoLesson ? 'Hide Video' : 'Video Lesson'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowFlashcards((v) => {
+                        const next = !v;
+                        if (next) setShowVideoLesson(false);
+                        return next;
+                      });
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                      showFlashcards
+                        ? 'border-amber-600 bg-amber-600 text-white hover:bg-amber-700'
+                        : 'border-amber-300 dark:border-amber-700/70 text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-900/40'
+                    }`}
+                  >
+                    <Layers className="w-4 h-4" />
+                    {showFlashcards ? 'Hide Flashcards' : 'Study Flashcards'}
+                    <span
+                      className={`text-xs font-mono-num ${
+                        showFlashcards ? 'text-amber-100' : 'text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      ({selected.keyDefinitions.length + selected.formulas.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenInClassroom(selected)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap"
+                  >
+                    <BookOpen className="w-4 h-4" />
+                    Teach in Classroom
+                  </button>
+                </div>
               </div>
+
+              {showVideoLesson && (
+                <div className="p-4 rounded-xl border border-teal-200 dark:border-teal-800/60 bg-teal-50/30 dark:bg-slate-900/40 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Animated Video Lesson — Ch. {selected.chapterNumber}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setShowVideoLesson(false)}
+                      className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <VideoLessonPlayer chapter={selected} />
+                </div>
+              )}
+
+              {showFlashcards && (
+                <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/30 dark:bg-slate-900/40 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Flashcard Study Mode — Ch. {selected.chapterNumber}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setShowFlashcards(false)}
+                      className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <FlashcardsPanel chapter={selected} />
+                </div>
+              )}
 
               <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">{selected.summary}</p>
               {selected.malayalamSummary && (
@@ -337,14 +527,26 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
                   </p>
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                 <input
                   type="text"
                   value={uploadTitle}
                   onChange={(e) => setUploadTitle(e.target.value)}
-                  placeholder="Material title (e.g., Ch 5 Pages 63–68)"
+                  placeholder="Material title (e.g., Science Ch 1 Plants)"
                   className="sm:col-span-2 px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
                 />
+                <select
+                  value={uploadSubject}
+                  onChange={(e) => setUploadSubject(e.target.value)}
+                  aria-label="Upload subject"
+                  className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                >
+                  {collectSubjects(chapters, true).map((subj) => (
+                    <option key={subj} value={subj}>
+                      {subj}
+                    </option>
+                  ))}
+                </select>
                 <select
                   value={materialType}
                   onChange={(e) => setMaterialType(e.target.value as typeof materialType)}
@@ -384,7 +586,7 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-medium">{u.title}</span>
                       <span className="text-xs text-slate-500 font-mono-num">
-                        {u.materialType} · {Math.round(u.fileSize / 1024)} KB
+                        {u.subject || DEFAULT_SUBJECT} · {u.materialType} · {Math.round(u.fileSize / 1024)} KB
                       </span>
                     </div>
                     {u.extractedPageRef && (
@@ -407,6 +609,22 @@ export function TextbookView({ chapters, progress, user, onOpenInClassroom }: Te
           )}
         </div>
       </div>
+
+      <ChapterEditorModal
+        isOpen={editorOpen}
+        onClose={() => {
+          setEditorOpen(false);
+          setEditingChapter(null);
+        }}
+        existingChapters={chapters}
+        editingChapter={editingChapter}
+        defaultSubject={selectedSubject !== 'All' ? selectedSubject : 'Science'}
+        onSaved={(saved) => {
+          setSelectedSubject(saved.subject);
+          setSelected(saved);
+          onChaptersChanged?.(saved);
+        }}
+      />
     </div>
   );
 }

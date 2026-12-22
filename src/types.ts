@@ -50,6 +50,7 @@ export interface WorkedExample {
 
 export interface TextbookChapter {
   id: string;
+  subject: string;
   chapterNumber: number;
   title: string;
   startPage: number;
@@ -285,6 +286,7 @@ export interface DoubtAnalyticsSummary {
 export interface TextbookUploadRow {
   id: string;
   title: string;
+  subject?: string;
   materialType: string;
   chapterId: string | null;
   fileName: string;

@@ -9,12 +9,14 @@ import type {
 } from '../types.ts';
 import {
   DEFAULT_DAILY_SCHEDULE,
+  EXTRA_SUBJECT_CHAPTERS_SEED,
   SUPPLEMENTARY_QUESTIONS_SEED,
   TEXTBOOK_AUTHOR,
   TEXTBOOK_CHAPTERS_SEED,
   TEXTBOOK_PUBLISHER,
   TEXTBOOK_TITLE,
 } from '../db/curriculum.ts';
+import { DEFAULT_SUBJECT, isMathSubject, normalizeSubjectName } from '../lib/subjects.ts';
 import { provisionAppwriteSchema } from './appwrite-schema.ts';
 
 export const COLLECTIONS = {
@@ -106,6 +108,7 @@ export function safeJsonParse<T>(raw: unknown, fallback: T): T {
 export function mapChapterDoc(doc: Record<string, unknown>) {
   return {
     id: String(doc['$id']),
+    subject: normalizeSubjectName(doc['subject'] ? String(doc['subject']) : DEFAULT_SUBJECT),
     chapterNumber: Number(doc['chapterNumber'] ?? 1),
     title: String(doc['title'] ?? ''),
     startPage: Number(doc['startPage'] ?? 1),
@@ -124,8 +127,9 @@ export function mapChapterDoc(doc: Record<string, unknown>) {
 }
 
 export function staticChaptersFallback() {
-  return TEXTBOOK_CHAPTERS_SEED.map((ch) => ({
+  const mathChapters = TEXTBOOK_CHAPTERS_SEED.map((ch) => ({
     id: `ch-${ch.chapterNumber}`,
+    subject: DEFAULT_SUBJECT,
     chapterNumber: ch.chapterNumber,
     title: ch.title,
     startPage: ch.startPage,
@@ -141,6 +145,25 @@ export function staticChaptersFallback() {
     formulas: ch.formulas,
     workedExamples: ch.workedExamples,
   }));
+  const extraChapters = EXTRA_SUBJECT_CHAPTERS_SEED.map((ch) => ({
+    id: ch.id,
+    subject: ch.subject,
+    chapterNumber: ch.chapterNumber,
+    title: ch.title,
+    startPage: ch.startPage,
+    endPage: ch.endPage,
+    textbookTitle: ch.textbookTitle,
+    author: ch.author,
+    publisher: ch.publisher,
+    summary: ch.summary,
+    malayalamSummary: ch.malayalamSummary,
+    visualMode: ch.visualMode,
+    learningObjectives: ch.learningObjectives,
+    keyDefinitions: ch.keyDefinitions,
+    formulas: ch.formulas,
+    workedExamples: ch.workedExamples,
+  }));
+  return [...mathChapters, ...extraChapters];
 }
 
 const CHAPTER_CACHE_TTL_MS = 5 * 60_000;
@@ -189,10 +212,14 @@ export async function resolveChapterById(chapterId: string) {
       if (parsedNum !== null) {
         const byNum = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
           Query.equal('chapterNumber', parsedNum),
-          Query.limit(1),
+          Query.limit(20),
         ]);
-        if (byNum.rows[0]) {
-          const mapped = mapChapterDoc(byNum.rows[0] as unknown as Record<string, unknown>);
+        const mathMatch =
+          byNum.rows.find((r) =>
+            isMathSubject(String((r as unknown as Record<string, unknown>)['subject'] ?? DEFAULT_SUBJECT)),
+          ) ?? byNum.rows[0];
+        if (mathMatch) {
+          const mapped = mapChapterDoc(mathMatch as unknown as Record<string, unknown>);
           chapterCache.set(trimmed, { value: mapped, expiresAt: Date.now() + CHAPTER_CACHE_TTL_MS });
           return mapped;
         }
@@ -309,40 +336,41 @@ export async function ensureAppwriteSeedData(): Promise<void> {
       const chRes = await tablesDB.listRows(
         databaseId,
         COLLECTIONS.textbookChapters,
-        [Query.limit(100)],
+        [Query.limit(200)],
       );
       const existingById = new Map<string, Record<string, unknown>>();
-      const existingByNumber = new Map<number, Record<string, unknown>>();
+      const existingMathByNumber = new Map<number, Record<string, unknown>>();
       for (const row of chRes.rows) {
         const rec = row as Record<string, unknown>;
         existingById.set(String(rec['$id']), rec);
+        const subj = normalizeSubjectName(rec['subject'] ? String(rec['subject']) : DEFAULT_SUBJECT);
         const num = Number(rec['chapterNumber']);
-        if (Number.isFinite(num) && num > 0) {
-          existingByNumber.set(num, rec);
+        if (isMathSubject(subj) && Number.isFinite(num) && num > 0) {
+          existingMathByNumber.set(num, rec);
         }
       }
 
-      const needsChapterSync =
-        chRes.total !== TEXTBOOK_CHAPTERS_SEED.length ||
-        TEXTBOOK_CHAPTERS_SEED.some((ch) => {
-          const existing =
-            existingById.get(`ch-${ch.chapterNumber}`) ??
-            existingByNumber.get(ch.chapterNumber);
-          if (!existing) return true;
-          return (
-            String(existing['title'] ?? '') !== ch.title ||
-            Number(existing['startPage'] ?? 0) !== ch.startPage ||
-            Number(existing['endPage'] ?? 0) !== ch.endPage ||
-            String(existing['textbookTitle'] ?? '') !== TEXTBOOK_TITLE
-          );
-        });
+      const needsChapterSync = TEXTBOOK_CHAPTERS_SEED.some((ch) => {
+        const existing =
+          existingById.get(`ch-${ch.chapterNumber}`) ??
+          existingMathByNumber.get(ch.chapterNumber);
+        if (!existing) return true;
+        return (
+          String(existing['subject'] ?? '') !== DEFAULT_SUBJECT ||
+          String(existing['title'] ?? '') !== ch.title ||
+          Number(existing['startPage'] ?? 0) !== ch.startPage ||
+          Number(existing['endPage'] ?? 0) !== ch.endPage ||
+          String(existing['textbookTitle'] ?? '') !== TEXTBOOK_TITLE
+        );
+      });
 
       if (needsChapterSync) {
         const chapterIdByNumber = new Map<number, string>();
         for (const ch of TEXTBOOK_CHAPTERS_SEED) {
           const rowId = `ch-${ch.chapterNumber}`;
-          const existing = existingById.get(rowId) ?? existingByNumber.get(ch.chapterNumber);
+          const existing = existingById.get(rowId) ?? existingMathByNumber.get(ch.chapterNumber);
           const payload = {
+            subject: DEFAULT_SUBJECT,
             chapterNumber: ch.chapterNumber,
             title: ch.title,
             startPage: ch.startPage,
@@ -381,7 +409,11 @@ export async function ensureAppwriteSeedData(): Promise<void> {
                 const refetched = await tablesDB.listRows(
                   databaseId,
                   COLLECTIONS.textbookChapters,
-                  [Query.equal('chapterNumber', ch.chapterNumber), Query.limit(1)],
+                  [
+                    Query.equal('subject', DEFAULT_SUBJECT),
+                    Query.equal('chapterNumber', ch.chapterNumber),
+                    Query.limit(1),
+                  ],
                 );
                 if (refetched.rows[0]) {
                   const targetId = String((refetched.rows[0] as unknown as Record<string, unknown>)['$id']);
@@ -443,6 +475,46 @@ export async function ensureAppwriteSeedData(): Promise<void> {
               sourceType: q.sourceType ?? 'ai_supplementary',
               createdByUserId: '',
             });
+          }
+        }
+      }
+
+      // Seed starter Science & Malayalam chapters only if that subject currently has zero chapters
+      const existingSubjects = new Set<string>();
+      for (const row of chRes.rows) {
+        const rec = row as Record<string, unknown>;
+        existingSubjects.add(
+          normalizeSubjectName(rec['subject'] ? String(rec['subject']) : DEFAULT_SUBJECT).toLowerCase(),
+        );
+      }
+      for (const extra of EXTRA_SUBJECT_CHAPTERS_SEED) {
+        if (existingSubjects.has(extra.subject.toLowerCase())) continue;
+        try {
+          await tablesDB.createRow(
+            databaseId,
+            COLLECTIONS.textbookChapters,
+            extra.id,
+            {
+              subject: extra.subject,
+              chapterNumber: extra.chapterNumber,
+              title: extra.title,
+              startPage: extra.startPage,
+              endPage: extra.endPage,
+              textbookTitle: extra.textbookTitle,
+              author: extra.author,
+              publisher: extra.publisher,
+              summary: extra.summary,
+              malayalamSummary: extra.malayalamSummary,
+              visualMode: extra.visualMode,
+              learningObjectives: JSON.stringify(extra.learningObjectives),
+              keyDefinitions: JSON.stringify(extra.keyDefinitions),
+              formulas: JSON.stringify(extra.formulas),
+              workedExamples: JSON.stringify(extra.workedExamples),
+            },
+          );
+        } catch (err) {
+          if ((err as { code?: number })?.code !== 409) {
+            console.warn(`[Appwrite] Starter subject seed skipped (${extra.id}):`, err);
           }
         }
       }

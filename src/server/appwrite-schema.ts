@@ -69,6 +69,7 @@ const TABLE_SCHEMAS: TableDef[] = [
     name: 'TextbookChapters',
     perms: [Permission.read(Role.any())],
     columns: [
+      { kind: 'str', key: 'subject', size: 64 },
       { kind: 'int', key: 'chapterNumber', required: true },
       { kind: 'str', key: 'title', size: 160, required: true },
       { kind: 'int', key: 'startPage', required: true },
@@ -91,6 +92,7 @@ const TABLE_SCHEMAS: TableDef[] = [
     columns: [
       { kind: 'str', key: 'uploadedByUserId', size: 128 },
       { kind: 'str', key: 'title', size: 200, required: true },
+      { kind: 'str', key: 'subject', size: 64 },
       { kind: 'str', key: 'materialType', size: 40, required: true },
       { kind: 'str', key: 'chapterId', size: 128 },
       { kind: 'str', key: 'fileName', size: 255, required: true },
@@ -482,11 +484,25 @@ export async function provisionAppwriteSchema({
       verbose,
     );
 
+  // Drop legacy single-column unique chapterNumber index so multiple subjects can each have Chapter 1, 2, ...
+  try {
+    await tablesDB.deleteIndex({
+      databaseId,
+      tableId: 'textbook_chapters',
+      key: 'idx_chNum',
+    });
+    if (verbose) console.log('Removed legacy unique index textbook_chapters.idx_chNum');
+  } catch (err) {
+    if (getErrCode(err) !== 404) {
+      // ignore if already absent or non-removable
+    }
+  }
+
   await Promise.allSettled([
     idx('users', 'idx_uid', ['uid'], TablesDBIndexType.Unique),
     idx('users', 'idx_role', ['role']),
     idx('student_profiles', 'idx_userId', ['userId'], TablesDBIndexType.Unique),
-    idx('textbook_chapters', 'idx_chNum', ['chapterNumber'], TablesDBIndexType.Unique),
+    idx('textbook_chapters', 'idx_subject_chNum', ['subject', 'chapterNumber']),
     idx('student_progress', 'idx_student_chapter', ['studentId', 'chapterId'], TablesDBIndexType.Unique),
     idx('quiz_questions', 'idx_chapter_diff', ['chapterId', 'difficulty']),
     idx('chat_messages', 'idx_chat_sc', ['studentId', 'chapterId']),

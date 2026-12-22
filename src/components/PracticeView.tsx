@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, HelpCircle, RefreshCw, XCircle } from 'lucide-react';
 import { authFetch } from '../lib/appwrite.ts';
+import { collectSubjects, isMathSubject } from '../lib/subjects.ts';
 import type { QuizQuestion, QuizResultRow, TextbookChapter } from '../types.ts';
 
 interface PracticeViewProps {
@@ -10,11 +11,18 @@ interface PracticeViewProps {
 }
 
 export function PracticeView({ chapters, initialChapterId, onQuizCompleted }: PracticeViewProps) {
+  const subjects = collectSubjects(chapters);
+  const initialChapterObj = initialChapterId ? chapters.find((c) => c.id === initialChapterId) : null;
+  const [selectedSubject, setSelectedSubject] = useState<string>(initialChapterObj?.subject ?? '');
   const [chapterId, setChapterId] = useState<string>(initialChapterId ?? '');
   const [difficulty, setDifficulty] = useState<1 | 2 | 3>(1);
   const [assessmentType, setAssessmentType] = useState<
     'chapter' | 'daily' | 'weekly' | 'monthly' | 'mental_math' | 'diagnostic'
   >(initialChapterId ? 'chapter' : 'diagnostic');
+
+  const visibleChapters = selectedSubject
+    ? chapters.filter((c) => c.subject.toLowerCase() === selectedSubject.toLowerCase())
+    : chapters;
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [hintsShown, setHintsShown] = useState<Record<string, boolean>>({});
@@ -40,6 +48,7 @@ export function PracticeView({ chapters, initialChapterId, onQuizCompleted }: Pr
     try {
       const qs = new URLSearchParams();
       if (chapterId) qs.set('chapterId', chapterId);
+      else if (selectedSubject) qs.set('subject', selectedSubject);
       if (assessmentType !== 'diagnostic' && chapterId) {
         qs.set('difficulty', String(difficulty));
       }
@@ -58,10 +67,10 @@ export function PracticeView({ chapters, initialChapterId, onQuizCompleted }: Pr
   useEffect(() => {
     loadQuestions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterId, difficulty, assessmentType]);
+  }, [selectedSubject, chapterId, difficulty, assessmentType]);
 
   const handleGenerateMore = async () => {
-    const targetChapter = chapterId || chapters[0]?.id;
+    const targetChapter = chapterId || visibleChapters[0]?.id || chapters[0]?.id;
     if (!targetChapter) return;
     setGenerating(true);
     setErrorMsg('');
@@ -137,7 +146,26 @@ export function PracticeView({ chapters, initialChapterId, onQuizCompleted }: Pr
       </div>
 
       {/* Filters */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className={`grid grid-cols-1 gap-3 ${subjects.length > 1 ? 'sm:grid-cols-4' : 'sm:grid-cols-3'}`}>
+        {subjects.length > 1 && (
+          <select
+            value={selectedSubject}
+            onChange={(e) => {
+              setSelectedSubject(e.target.value);
+              setChapterId('');
+            }}
+            aria-label="Subject filter"
+            className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29]"
+          >
+            <option value="">All Subjects</option>
+            {subjects.map((subj) => (
+              <option key={subj} value={subj}>
+                {subj}
+              </option>
+            ))}
+          </select>
+        )}
+
         <select
           value={assessmentType}
           onChange={(e) => setAssessmentType(e.target.value as typeof assessmentType)}
@@ -147,7 +175,9 @@ export function PracticeView({ chapters, initialChapterId, onQuizCompleted }: Pr
           <option value="diagnostic">Friendly Start Diagnostic</option>
           <option value="chapter">Chapter Exercise</option>
           <option value="daily">Daily Practice</option>
-          <option value="mental_math">Mental Mathematics</option>
+          {(!selectedSubject || isMathSubject(selectedSubject)) && (
+            <option value="mental_math">Mental Mathematics</option>
+          )}
           <option value="weekly">Weekly Test</option>
           <option value="monthly">Monthly Examination</option>
         </select>
@@ -158,10 +188,12 @@ export function PracticeView({ chapters, initialChapterId, onQuizCompleted }: Pr
           aria-label="Chapter filter"
           className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151E29]"
         >
-          <option value="">All {chapters.length || 17} Chapters</option>
-          {chapters.map((c) => (
+          <option value="">
+            All {visibleChapters.length} {selectedSubject ? `${selectedSubject} ` : ''}Chapters
+          </option>
+          {visibleChapters.map((c) => (
             <option key={c.id} value={c.id}>
-              Ch. {c.chapterNumber}: {c.title}
+              {selectedSubject ? '' : `${c.subject} · `}Ch. {c.chapterNumber}: {c.title}
             </option>
           ))}
         </select>

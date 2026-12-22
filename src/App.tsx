@@ -26,6 +26,8 @@ import { PracticeView } from './components/PracticeView.tsx';
 import { ReportsView } from './components/ReportsView.tsx';
 import { AdminConsoleView } from './components/AdminConsoleView.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
+import { StreakFlameBadge } from './components/StreakFlameBadge.tsx';
+import { collectSubjects, getSubjectPreset } from './lib/subjects.ts';
 
 type PageKey = 'home' | 'classroom' | 'textbook' | 'practice' | 'reports' | 'admin';
 
@@ -45,6 +47,7 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [notifications, setNotifications] = useState<NotificationRow[]>([]);
   const [chapters, setChapters] = useState<TextbookChapter[]>([]);
+  const [homeSubject, setHomeSubject] = useState<string>('All');
   const [progress, setProgress] = useState<StudentProgressRow[]>([]);
   const [achievements, setAchievements] = useState<AchievementRow[]>([]);
   const [activeChapterId, setActiveChapterId] = useState<string | null>(null);
@@ -55,6 +58,21 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  const reloadChapters = async (focusChapterId?: string) => {
+    try {
+      const chData = await fetch('/api/chapters').then((r) => r.json());
+      const list: TextbookChapter[] = chData.chapters ?? [];
+      setChapters(list);
+      if (focusChapterId) {
+        setActiveChapterId(focusChapterId);
+      } else if (list[0]) {
+        setActiveChapterId((prev) => (prev && list.some((c) => c.id === prev) ? prev : list[0]!.id));
+      }
+    } catch {
+      // keep existing chapters
+    }
+  };
 
   useEffect(() => {
     // Load public textbook catalog & school schedule immediately
@@ -336,17 +354,25 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
           {!authReady ? (
             <span className="text-xs text-slate-400 whitespace-nowrap">Loading...</span>
           ) : authUser ? (
-            <button
-              type="button"
-              onClick={() => navigate('classroom')}
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-teal-700 text-white hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
-            >
-              Open Classroom
-            </button>
+            <>
+              <StreakFlameBadge
+                streakDays={studentProfile?.streakDays ?? 1}
+                studentName={studentName}
+                size="sm"
+                align="right"
+              />
+              <button
+                type="button"
+                onClick={() => navigate('classroom')}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-teal-700 text-white hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                Open Classroom
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -454,10 +480,13 @@ export default function App() {
                 </div>
               </div>
               <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">Learning Streak</div>
-                <div className="font-display text-2xl font-semibold font-mono-num mt-0.5">
-                  {studentProfile?.streakDays ?? 1} day{(studentProfile?.streakDays ?? 1) === 1 ? '' : 's'}
-                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 mb-1.5">Learning Streak</div>
+                <StreakFlameBadge
+                  streakDays={studentProfile?.streakDays ?? 1}
+                  studentName={studentName}
+                  size="lg"
+                  align="left"
+                />
               </div>
               <div>
                 <div className="text-xs text-slate-500 dark:text-slate-400">Adaptive Level</div>
@@ -517,22 +546,59 @@ export default function App() {
               </section>
             )}
 
-            {/* 14 Textbook Chapters Roadmap */}
+            {/* Chapters Roadmap by Subject */}
             <section className="space-y-4">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <h2 className="font-display text-xl font-semibold">
-                  {chapters.length || 17} Chapters · Revised Mathematics Made Easy – Class 5
+                  {homeSubject === 'All'
+                    ? `${chapters.length || 17} Chapters · ${collectSubjects(chapters).join(' & ')}`
+                    : `${homeSubject} · ${getSubjectPreset(homeSubject).defaultTextbook}`}
                 </h2>
                 <button
                   type="button"
                   onClick={() => navigate('textbook')}
                   className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline"
                 >
-                  Open full textbook index
+                  {isAdmin ? 'Manage subjects & chapters' : 'Open full textbook index'}
                 </button>
               </div>
+              {collectSubjects(chapters).length > 1 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setHomeSubject('All')}
+                    className={`px-3 py-1 text-xs font-medium rounded-lg border transition-colors ${
+                      homeSubject === 'All'
+                        ? 'bg-teal-700 text-white border-teal-700'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    All Subjects
+                  </button>
+                  {collectSubjects(chapters).map((subj) => (
+                    <button
+                      key={subj}
+                      type="button"
+                      onClick={() => setHomeSubject(subj)}
+                      className={`px-3 py-1 text-xs font-medium rounded-lg border transition-colors ${
+                        homeSubject.toLowerCase() === subj.toLowerCase()
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {subj}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {chapters.map((ch) => {
+                {chapters
+                  .filter(
+                    (ch) =>
+                      homeSubject === 'All' ||
+                      ch.subject.toLowerCase() === homeSubject.toLowerCase(),
+                  )
+                  .map((ch) => {
                   const p = progress.find((item) => item.chapterId === ch.id);
                   return (
                     <button
@@ -546,7 +612,7 @@ export default function App() {
                     >
                       <div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                          Chapter {ch.chapterNumber} · Pages {ch.startPage}–{ch.endPage}
+                          {ch.subject} · Chapter {ch.chapterNumber} · Pages {ch.startPage}–{ch.endPage}
                         </div>
                         <div className="font-display text-base font-semibold mt-1 text-slate-900 dark:text-slate-100">
                           {ch.title}
@@ -602,6 +668,7 @@ export default function App() {
               setActiveChapterId(ch.id);
               navigate('classroom');
             }}
+            onChaptersChanged={(saved) => void reloadChapters(saved?.id)}
           />
         )}
 
@@ -620,6 +687,7 @@ export default function App() {
             currentUser={appUser}
             chapters={chapters}
             onSettingsUpdated={loadAccountData}
+            onChaptersChanged={() => void reloadChapters()}
           />
         )}
       </main>
