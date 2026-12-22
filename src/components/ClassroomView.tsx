@@ -68,6 +68,7 @@ import { QuestionModePanel } from './QuestionModePanel.tsx';
 import { DesktopClassroomControlsModal } from './DesktopClassroomControlsModal.tsx';
 import { FloatingMeeraWidget } from './FloatingMeeraWidget.tsx';
 import { ChapterExamPanel } from './ChapterExamPanel.tsx';
+import { TeacherBlackboardModal } from './TeacherBlackboardModal.tsx';
 
 const VOICE_PREF_KEY = 'mathbuddy_voice_model_id_v3';
 const ML_VOICE_PREF_KEY = 'mathbuddy_ml_voice_enabled';
@@ -199,6 +200,11 @@ export function ClassroomView({
     `Pages ${activeChapter.startPage}–${activeChapter.endPage}`,
     ...(activeChapter.learningObjectives.slice(0, 2)),
   ]);
+  const [boardFullscreenOpen, setBoardFullscreenOpen] = useState(false);
+  const [autoOpenBoardOnWrite, setAutoOpenBoardOnWrite] = useState(true);
+  const [boardWriteCycle, setBoardWriteCycle] = useState(0);
+  const [isTeacherWriting, setIsTeacherWriting] = useState(false);
+  const writingTimerRef = useRef<number | null>(null);
   const [activeTab, setActiveTab] = useState<'visual' | 'scratchpad' | 'studykit'>('visual');
   const [attachedPhoto, setAttachedPhoto] = useState<{
     base64: string;
@@ -432,6 +438,10 @@ export function ClassroomView({
     return () => {
       window.removeEventListener('pointerdown', unlockAudio);
       window.removeEventListener('keydown', unlockAudio);
+      if (writingTimerRef.current !== null) {
+        window.clearTimeout(writingTimerRef.current);
+        writingTimerRef.current = null;
+      }
       stopSpeaking();
       if (audioCtxRef.current) {
         audioCtxRef.current.close().catch(() => {});
@@ -440,6 +450,13 @@ export function ClassroomView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const clearWritingTimer = () => {
+    if (writingTimerRef.current !== null) {
+      window.clearTimeout(writingTimerRef.current);
+      writingTimerRef.current = null;
+    }
+  };
 
   const scrollChatToBottom = (force = false) => {
     const el = chatScrollRef.current;
@@ -475,6 +492,9 @@ export function ClassroomView({
     setExamRetestTopics([]);
     setRemedialTopics([]);
     setLatestExamSummary(null);
+    clearWritingTimer();
+    setIsTeacherWriting(false);
+    setBoardFullscreenOpen(false);
 
     const p = progress.find((item) => item.chapterId === activeChapter.id);
     const recovered = loadLessonRecoverySnapshot(activeChapter.id);
@@ -555,6 +575,9 @@ export function ClassroomView({
     setExamRetestTopics([]);
     setRemedialTopics([]);
     setLatestExamSummary(null);
+    clearWritingTimer();
+    setIsTeacherWriting(false);
+    setBoardFullscreenOpen(false);
     setMessages([]);
     setPendingHistory([]);
     setStartChoicePending(false);
@@ -1910,6 +1933,9 @@ export function ClassroomView({
     setPausedLesson(snapshot);
     saveLessonRecoverySnapshot(snapshot);
     setQuestionModeActive(true);
+    setBoardFullscreenOpen(false);
+    clearWritingTimer();
+    setIsTeacherWriting(false);
     setQuestionStatus('acknowledging');
     setRecognizedSpeech('');
     setInterimSpeech('');
@@ -2317,6 +2343,17 @@ export function ClassroomView({
     setErrorMsg('');
     setLoadingChat(true);
     setExpression(isAutoStart ? 'welcoming' : 'explaining');
+    let wroteNewBoardContent = false;
+    if (!questionMode?.active && !examModeOpen) {
+      clearWritingTimer();
+      setIsTeacherWriting(true);
+      if (
+        autoOpenBoardOnWrite &&
+        (/blackboard|board|write step/i.test(message) || lessonStep === 4)
+      ) {
+        setBoardFullscreenOpen(true);
+      }
+    }
 
     const streamId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const placeholderTurn: ChatMessageRow = {
@@ -2381,7 +2418,19 @@ export function ClassroomView({
         ),
       );
       if (Array.isArray(data.blackboardSteps) && data.blackboardSteps.length > 0) {
+        wroteNewBoardContent = true;
         setBlackboardLines(data.blackboardSteps);
+        setActiveTab('scratchpad');
+        setBoardWriteCycle((c) => c + 1);
+        clearWritingTimer();
+        setIsTeacherWriting(true);
+        writingTimerRef.current = window.setTimeout(() => {
+          setIsTeacherWriting(false);
+          writingTimerRef.current = null;
+        }, 2400);
+        if (autoOpenBoardOnWrite && !questionMode?.active && !examModeOpen) {
+          setBoardFullscreenOpen(true);
+        }
       }
       const targetChapterLang = getSubjectLanguage(chapter.subject);
       if (data.replyMl && !targetChapterLang) setShowMalayalam(true);
@@ -2550,6 +2599,10 @@ export function ClassroomView({
       }
     } finally {
       setLoadingChat(false);
+      if (!wroteNewBoardContent) {
+        clearWritingTimer();
+        setIsTeacherWriting(false);
+      }
     }
   };
 
@@ -2630,6 +2683,9 @@ export function ClassroomView({
     stopSpeaking();
     stopQuestionListening();
     setQuestionModeActive(false);
+    setBoardFullscreenOpen(false);
+    clearWritingTimer();
+    setIsTeacherWriting(false);
     setStartChoicePending(false);
     setExamRetestTopics(weakTopics);
     setExamModeOpen(true);
@@ -3089,9 +3145,11 @@ export function ClassroomView({
             blackboardLines={blackboardLines}
             expression={expression}
             isSpeaking={isSpeaking}
+            isWriting={isTeacherWriting}
             visualMode={activeChapter.visualMode}
             reducedMotion={reducedMotion || desktopPrefs.lowPerfGraphics}
             speechLevelRef={speechLevelRef}
+            onExpandBoard={() => setBoardFullscreenOpen(true)}
             containerClassName="relative w-full h-[260px] sm:h-[300px] lg:h-auto lg:flex-[50] lg:min-h-[240px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-[#EFE9DF]"
           />
 
@@ -3133,11 +3191,21 @@ export function ClassroomView({
                   Study Kit
                 </button>
               </div>
-              <span className="hidden xl:inline text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {activeTab === 'studykit'
-                  ? `Ch. ${activeChapter.chapterNumber} quick study`
-                  : `Ch. ${activeChapter.chapterNumber} visual aid`}
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setBoardFullscreenOpen(true)}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-teal-700/30 bg-teal-700/10 text-teal-800 dark:text-teal-200 hover:bg-teal-700/20"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  Full Screen Board
+                </button>
+                <span className="hidden xl:inline text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {activeTab === 'studykit'
+                    ? `Ch. ${activeChapter.chapterNumber} quick study`
+                    : `Ch. ${activeChapter.chapterNumber} visual aid`}
+                </span>
+              </div>
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-2.5">
               {activeTab === 'visual' ? (
@@ -3153,7 +3221,12 @@ export function ClassroomView({
                   reducedMotion={reducedMotion}
                 />
               ) : activeTab === 'scratchpad' ? (
-                <ScratchpadCanvas />
+                <ScratchpadCanvas
+                  teacherName={teacherName}
+                  teacherLines={blackboardLines}
+                  isWriting={isTeacherWriting}
+                  onExpandFullscreen={() => setBoardFullscreenOpen(true)}
+                />
               ) : (
                 <QuickStudyKit
                   chapter={activeChapter}
@@ -3758,6 +3831,34 @@ export function ClassroomView({
         onToggleHandsFreeInterrupt={() => void handleToggleHandsFreeInterrupt()}
         onUpdatePrefs={updateDesktopPrefs}
         onClose={() => setDesktopControlsOpen(false)}
+      />
+
+      {/* Full-Screen Teacher Blackboard Modal */}
+      <TeacherBlackboardModal
+        isOpen={boardFullscreenOpen}
+        teacherName={teacherName}
+        chapterTitle={`Ch. ${activeChapter.chapterNumber}: ${activeChapter.title}`}
+        lines={blackboardLines}
+        writeCycle={boardWriteCycle}
+        isWriting={isTeacherWriting}
+        isSpeaking={isSpeaking}
+        voiceEnabled={voiceEnabled}
+        autoOpenOnWrite={autoOpenBoardOnWrite}
+        latestTeacherNote={[...messages].reverse().find((m) => m.role === 'assistant')?.messageEn?.trim() || undefined}
+        onToggleAutoOpen={() => setAutoOpenBoardOnWrite((v) => !v)}
+        onToggleVoice={() => {
+          if (voiceEnabled) stopSpeaking();
+          setVoiceEnabled((v) => !v);
+        }}
+        onSpeakBoard={() => {
+          if (blackboardLines.length > 0) {
+            void speakText(blackboardLines.join('. '), lessonTtsLang, undefined, true);
+          }
+        }}
+        onSendQuickReply={(txt) => {
+          void handleSend(txt);
+        }}
+        onClose={() => setBoardFullscreenOpen(false)}
       />
     </div>
   );

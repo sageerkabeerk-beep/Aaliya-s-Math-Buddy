@@ -19,12 +19,15 @@ interface Classroom3DProps {
   blackboardLines: string[];
   expression: TeacherExpression;
   isSpeaking: boolean;
+  isWriting?: boolean;
   visualMode: string;
   reducedMotion?: boolean;
   /** Live audio RMS amplitude (0..1) driven by Web Audio AnalyserNode for lip-sync. */
   speechLevelRef?: MutableRefObject<number>;
   /** Optional wrapper classes to control sizing inside split single-view layouts. */
   containerClassName?: string;
+  /** Expand teacher blackboard to full screen. */
+  onExpandBoard?: () => void;
 }
 
 const AVATAR_PALETTES = {
@@ -454,6 +457,7 @@ function drawBlackboardTexture(
   lines: string[],
   teacherName: string,
   boardBg: string,
+  isWriting = false,
 ) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -477,7 +481,7 @@ function drawBlackboardTexture(
   // Subtle chalk guide lines
   ctx.strokeStyle = 'rgba(255,255,255,0.032)';
   ctx.lineWidth = 1;
-  for (let y = 26; y < h; y += 38) {
+  for (let y = 26; y < h; y += 36) {
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(w, y);
@@ -490,48 +494,54 @@ function drawBlackboardTexture(
 
   // Heading
   ctx.fillStyle = '#fde68a';
-  ctx.font = 'bold 34px "DM Sans", sans-serif';
-  ctx.fillText(chapterTitle.slice(0, 40), 48, 78);
+  ctx.font = 'bold 32px "DM Sans", sans-serif';
+  ctx.fillText(chapterTitle.slice(0, 44), 48, 72);
 
-  ctx.fillStyle = 'rgba(241,245,249,0.72)';
-  ctx.font = '20px "JetBrains Mono", monospace';
-  ctx.fillText(`${teacherName} · Step-by-Step Blackboard`, 48, 114);
+  ctx.fillStyle = isWriting ? '#99f6e4' : 'rgba(241,245,249,0.75)';
+  ctx.font = '19px "JetBrains Mono", monospace';
+  ctx.fillText(
+    isWriting ? `${teacherName} is writing on the board...` : `${teacherName} · Classroom Blackboard`,
+    48,
+    106,
+  );
 
   ctx.strokeStyle = 'rgba(253,230,138,0.45)';
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.moveTo(48, 134);
-  ctx.lineTo(w - 48, 134);
+  ctx.moveTo(48, 124);
+  ctx.lineTo(w - 48, 124);
   ctx.stroke();
 
   // Chalk writing lines
   ctx.fillStyle = '#f8fafc';
-  ctx.font = '27px "DM Sans", sans-serif';
-  let y = 188;
-  const maxLines = 6;
+  ctx.font = '24px "DM Sans", sans-serif';
+  let y = 172;
+  const maxLines = 8;
   const items =
     lines.length > 0 ? lines.slice(0, maxLines) : ['Ask me a question or press Next Step!'];
 
-  for (const raw of items) {
-    const line = String(raw).trim();
-    const words = line.split(/\s+/);
+  for (let idx = 0; idx < items.length; idx++) {
+    const raw = String(items[idx] ?? '').trim();
+    if (!raw) continue;
+    const prefix = `${idx + 1}. `;
+    const words = `${prefix}${raw}`.split(/\s+/);
     let current = '';
     for (const word of words) {
       const test = current ? `${current} ${word}` : word;
       if (ctx.measureText(test).width > w - 104 && current) {
         ctx.fillText(current, 52, y);
-        y += 38;
+        y += 33;
         current = word;
-        if (y > h - 46) break;
+        if (y > h - 40) break;
       } else {
         current = test;
       }
     }
-    if (current && y <= h - 46) {
+    if (current && y <= h - 40) {
       ctx.fillText(current, 52, y);
-      y += 46;
+      y += 40;
     }
-    if (y > h - 46) break;
+    if (y > h - 40) break;
   }
 }
 
@@ -604,10 +614,12 @@ export function Classroom3D({
   blackboardLines,
   expression,
   isSpeaking,
+  isWriting = false,
   visualMode,
   reducedMotion = false,
   speechLevelRef,
   containerClassName,
+  onExpandBoard,
 }: Classroom3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('classroom');
@@ -626,6 +638,7 @@ export function Classroom3D({
   const stateRef = useRef({
     expression,
     isSpeaking,
+    isWriting,
     reducedMotion,
     visualMode,
     avatarStyle,
@@ -651,7 +664,7 @@ export function Classroom3D({
   };
 
   useEffect(() => {
-    stateRef.current = { expression, isSpeaking, reducedMotion, visualMode, avatarStyle };
+    stateRef.current = { expression, isSpeaking, isWriting, reducedMotion, visualMode, avatarStyle };
     const palette = AVATAR_PALETTES[avatarStyle] ?? AVATAR_PALETTES.classic_teal;
     if (materialsRef.current.garment) {
       materialsRef.current.garment.color.setHex(palette.garment);
@@ -669,12 +682,19 @@ export function Classroom3D({
         blackboardLines,
         teacherName,
         palette.boardBg,
+        isWriting,
       );
       boardRef.current.texture.needsUpdate = true;
+    }
+    if (isWriting) {
+      const p = CAMERA_PRESETS.board;
+      setCameraPreset('board');
+      presetRef.current = { active: true, pos: p.pos.clone(), target: p.target.clone() };
     }
   }, [
     expression,
     isSpeaking,
+    isWriting,
     reducedMotion,
     visualMode,
     avatarStyle,
@@ -1648,7 +1668,7 @@ export function Classroom3D({
       }
       const delta = Math.min(clock.getDelta(), 0.05);
       const t = clock.elapsedTime;
-      const { expression: expr, isSpeaking: speaking, reducedMotion: rm } = stateRef.current;
+      const { expression: expr, isSpeaking: speaking, isWriting: writing, reducedMotion: rm } = stateRef.current;
       const motionScale = rm ? 0.14 : 1.0;
 
       // Update analog classroom clock to real local time
@@ -1801,9 +1821,10 @@ export function Classroom3D({
         eye.brow.rotation.z = THREE.MathUtils.damp(eye.brow.rotation.z, browTilt, 8, delta);
       }
 
-      // Expressive head nods & turns
-      const targetHeadY =
-        expr === 'pointing'
+      // Expressive head nods & turns (looks toward board when writing)
+      const targetHeadY = writing
+        ? -0.34
+        : expr === 'pointing'
           ? -0.24
           : expr === 'welcoming'
             ? 0.06
@@ -1824,7 +1845,12 @@ export function Classroom3D({
       let lsZ = -0.14;
       let leX = -0.82;
 
-      if (expr === 'pointing') {
+      if (writing) {
+        // Chalk writing strokes across the blackboard
+        rsZ = 0.68 + Math.sin(t * 6.4) * 0.16 * motionScale;
+        rsX = -1.08 + Math.cos(t * 9.2) * 0.09 * motionScale;
+        reX = -0.44 + Math.sin(t * 11.5) * 0.12 * motionScale;
+      } else if (expr === 'pointing') {
         rsZ = 0.56;
         rsX = -0.92;
         reX = -0.35 + Math.sin(t * 2.8) * 0.06 * motionScale;
@@ -1913,8 +1939,19 @@ export function Classroom3D({
       <div className="absolute top-3 left-3 px-3 py-1 rounded-lg bg-[#0F172A]/80 text-white text-xs font-medium flex items-center gap-2 pointer-events-none">
         <span>{teacherName}</span>
         <span aria-hidden="true">·</span>
-        <span className="capitalize">{expression}</span>
+        <span className="capitalize">{isWriting ? 'Writing on Board' : expression}</span>
       </div>
+
+      {/* Top-right Full Screen Blackboard button */}
+      {onExpandBoard && (
+        <button
+          type="button"
+          onClick={onExpandBoard}
+          className="absolute top-3 right-3 px-3 py-1 rounded-lg bg-[#143E3B]/90 border border-amber-300/60 text-amber-200 text-xs font-semibold hover:bg-[#143E3B] transition-colors shadow-sm"
+        >
+          Full Screen Board
+        </button>
+      )}
 
       {/* Collapsible bottom cinema camera dock (no backdrop-blur over WebGL) */}
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1">
