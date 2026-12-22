@@ -715,7 +715,7 @@ export function Classroom3D({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -771,7 +771,7 @@ export function Classroom3D({
     const keyLight = new THREE.DirectionalLight(0xfff1dc, 1.95);
     keyLight.position.set(-2.8, 4.4, 4.2);
     keyLight.castShadow = !isSoftwareGl;
-    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.mapSize.set(768, 768);
     keyLight.shadow.camera.near = 0.8;
     keyLight.shadow.camera.far = 14;
     keyLight.shadow.camera.left = -3.8;
@@ -1641,6 +1641,11 @@ export function Classroom3D({
 
     function tick() {
       if (disposed) return;
+      if (document.hidden) {
+        if (isSoftwareGl) frameId = window.setTimeout(tick, 250);
+        else frameId = requestAnimationFrame(tick);
+        return;
+      }
       const delta = Math.min(clock.getDelta(), 0.05);
       const t = clock.elapsedTime;
       const { expression: expr, isSpeaking: speaking, reducedMotion: rm } = stateRef.current;

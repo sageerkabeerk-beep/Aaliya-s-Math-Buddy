@@ -979,7 +979,7 @@ export function ClassroomView({
     cacheKey: string,
     token: number,
     optionalMl?: string,
-  ): Promise<'played' | 'blocked' | 'rate_limited' | 'fallback'> => {
+  ): Promise<'played' | 'blocked' | 'rate_limited' | 'server_fallback' | 'fallback'> => {
     const abortCtrl = new AbortController();
     ttsAbortRef.current = abortCtrl;
 
@@ -1059,7 +1059,7 @@ export function ClassroomView({
 
     const flushPendingPcm = async (force = false) => {
       if (speakTokenRef.current !== token) return;
-      const minBytes = startedScheduling ? 9600 : 14400; // 300ms pre-buffer then ~200ms frames
+      const minBytes = startedScheduling ? 7200 : 6400; // ~133ms pre-buffer then ~150ms frames
       if (!force && pendingByteLen < minBytes) return;
       if (pendingByteLen === 0 && carryByte === null) return;
 
@@ -1124,7 +1124,7 @@ export function ClassroomView({
       else source.connect(ctx.destination);
 
       const startAt = isFreshOrUnderrun
-        ? ctx.currentTime + (startedScheduling ? 0.05 : 0.14)
+        ? ctx.currentTime + (startedScheduling ? 0.02 : 0.045)
         : nextStartTime;
       startedScheduling = true;
       source.start(startAt);
@@ -1214,7 +1214,8 @@ export function ClassroomView({
       cancelAnimationFrame(rafMeterRef.current);
       speechLevelRef.current = 0;
       setLoadingVoice(false);
-      return fallbackRateLimited ? 'rate_limited' : 'fallback';
+      if (fallbackRateLimited) return 'rate_limited';
+      return shouldFallback ? 'server_fallback' : 'fallback';
     }
 
     // Cache full PCM for instant replay on "Speak aloud"
@@ -1326,14 +1327,14 @@ export function ClassroomView({
     }
 
     // 3. Primary path: live Gemini streaming PCM (buffered to avoid chunk choppiness)
-    let streamRateLimited = false;
+    let skipSpeakFallback = false;
     setLoadingVoice(true);
     try {
       const outcome = await streamGeminiPcm(cleaned, lang, model.id, cacheKey, token, optionalMl);
       if (outcome === 'played' || outcome === 'blocked' || speakTokenRef.current !== token) {
         return;
       }
-      streamRateLimited = outcome === 'rate_limited';
+      skipSpeakFallback = outcome === 'rate_limited' || outcome === 'server_fallback';
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError' || speakTokenRef.current !== token) {
         setLoadingVoice(false);
@@ -1341,11 +1342,12 @@ export function ClassroomView({
       }
     }
 
-    // 4. Secondary Gemini path: complete studio WAV via /api/tts/speak (zero SSE proxy/jitter issues)
-    if (!streamRateLimited && speakTokenRef.current === token) {
+    // 4. Secondary Gemini path: complete WAV via /api/tts/speak (only on SSE transport failure)
+    if (!skipSpeakFallback && speakTokenRef.current === token) {
+      const abortCtrl = new AbortController();
+      ttsAbortRef.current = abortCtrl;
+      const timeoutId = window.setTimeout(() => abortCtrl.abort(), 9000);
       try {
-        const abortCtrl = new AbortController();
-        ttsAbortRef.current = abortCtrl;
         const wavRes = await authFetch('/api/tts/speak', {
           method: 'POST',
           signal: abortCtrl.signal,
@@ -1355,6 +1357,7 @@ export function ClassroomView({
             voiceId: model.id,
           }),
         });
+        window.clearTimeout(timeoutId);
         if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
         if (wavRes.ok && speakTokenRef.current === token) {
           const wavData = await wavRes.json();
@@ -1379,9 +1382,14 @@ export function ClassroomView({
           }
         }
       } catch (err) {
-        if ((err as { name?: string })?.name === 'AbortError' || speakTokenRef.current !== token) {
+        window.clearTimeout(timeoutId);
+        if (ttsAbortRef.current === abortCtrl) ttsAbortRef.current = null;
+        if (speakTokenRef.current !== token) {
           setLoadingVoice(false);
           return;
+        }
+        if ((err as { name?: string })?.name !== 'AbortError') {
+          // Fall through to browser speech fallback
         }
       }
     }

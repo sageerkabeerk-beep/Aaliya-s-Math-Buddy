@@ -1,3 +1,4 @@
+import { Modality, ThinkingLevel } from '@google/genai';
 import express, { type Request, type Response } from 'express';
 import multer from 'multer';
 import { ID, Permission, Query, Role } from 'node-appwrite';
@@ -33,6 +34,7 @@ import {
   formatGeminiError,
   getGeminiAudioClient,
   getGeminiClient,
+  getGeminiLiveClient,
   LOW_THINKING_CONFIG,
   TUTOR_MODEL,
 } from '../lib/gemini.ts';
@@ -1003,14 +1005,16 @@ async function prepareTutorContext(params: {
     resolveChapterById(params.chapterId),
     getActiveAiConfig(),
     getStudentNameCached(params.studentId),
-    tablesDB
-      .listRows(databaseId, COLLECTIONS.chatMessages, [
-        Query.equal('studentId', params.studentId),
-        Query.equal('chapterId', params.chapterId),
-        Query.orderDesc('$createdAt'),
-        Query.limit(6),
-      ])
-      .catch(() => ({ rows: [] })),
+    params.isAutoStart
+      ? Promise.resolve({ rows: [] })
+      : tablesDB
+          .listRows(databaseId, COLLECTIONS.chatMessages, [
+            Query.equal('studentId', params.studentId),
+            Query.equal('chapterId', params.chapterId),
+            Query.orderDesc('$createdAt'),
+            Query.limit(6),
+          ])
+          .catch(() => ({ rows: [] })),
   ]);
   if (!chapter) return null;
 
@@ -1065,7 +1069,7 @@ INTELLIGENT DOUBT CLEARING RULES:
   const systemInstruction = `You are ${teacherName}, a warm, fast, encouraging Grade 5 maths teacher for ${studentName} at The Oxford School, Trivandrum, Kerala, India.
 Textbook: Revised Mathematics Made Easy – Class 5. Chapter ${chapter.chapterNumber}: ${chapter.title} (pp. ${chapter.startPage}–${chapter.endPage}).
 Step: ${params.lessonStep}/10. ${aiConfig.systemPromptAddon}
-Teach simply step-by-step using Indian examples (₹). Keep replies warm and crisp (${params.isAutoStart ? '3–4 short English sentences + 3 crisp blackboard points' : '2–3 short sentences + 2–3 short blackboard steps'}) so voice plays fast.
+Teach simply step-by-step using Indian examples (₹). Keep replies warm and crisp (${params.isAutoStart ? '2–3 short English sentences + 3 crisp blackboard points' : '1–2 short, clear sentences + 2–3 short blackboard steps'}) so voice plays fast.
 Malayalam: ${malayalamLine}${startBriefBlock}${masteryBlock}${doubtBlock}`;
 
   const transcript = [...historyRes.rows]
@@ -1572,14 +1576,130 @@ function parseRetryMsFromError(error: unknown): number {
 const ttsPcmCache = new Map<string, { pcmBase64: string; sampleRate: number }>();
 const MAX_TTS_PCM_CACHE = 80;
 
+function pcm24kToWavBase64(pcm: Buffer): string {
+  const wav = Buffer.alloc(44 + pcm.length);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + pcm.length, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20); // PCM
+  wav.writeUInt16LE(1, 22); // mono
+  wav.writeUInt32LE(24000, 24);
+  wav.writeUInt32LE(48000, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(pcm.length, 40);
+  pcm.copy(wav, 44);
+  return wav.toString('base64');
+}
+
+async function streamGeminiLiveSpeech(params: {
+  spokenText: string;
+  voiceName: string;
+  language: 'en-IN' | 'ml-IN';
+  gender: 'female' | 'male';
+  isAborted: () => boolean;
+  onFirstAudio: () => void;
+  onAudioChunk: (base64Pcm: string, rawBuf: Buffer) => void;
+}): Promise<Buffer[]> {
+  const liveAi = getGeminiLiveClient();
+  const pcmChunks: Buffer[] = [];
+  let sentStart = false;
+  let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+  const sysPrompt =
+    params.language === 'ml-IN'
+      ? `You are a pure Malayalam text-to-speech reader in a warm Kerala ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word, starting immediately. Never add greetings, extra words, or commentary.`
+      : `You are a pure text-to-speech reader in a warm, natural Indian English ${params.gender} school teacher voice. Speak ONLY the exact text provided by the user word-for-word, starting immediately. Never reply, greet, or add extra words.`;
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(firstAudioTimer);
+      clearTimeout(overallTimer);
+      try {
+        session?.close();
+      } catch {
+        // ignore close errors
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const firstAudioTimer = setTimeout(() => {
+      if (!sentStart) finish(new Error('Gemini Live TTS first-audio timeout'));
+    }, 5500);
+
+    const overallTimer = setTimeout(() => {
+      finish(sentStart ? undefined : new Error('Gemini Live TTS overall timeout'));
+    }, 24_000);
+
+    liveAi.live
+      .connect({
+        model: 'gemini-4-live',
+        config: {
+          responseModalities: [Modality.AUDIO],
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: params.voiceName } },
+          },
+          systemInstruction: sysPrompt,
+        },
+        callbacks: {
+          onmessage: (msg) => {
+            if (params.isAborted()) {
+              finish();
+              return;
+            }
+            for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                if (!sentStart) {
+                  sentStart = true;
+                  clearTimeout(firstAudioTimer);
+                  params.onFirstAudio();
+                }
+                const rawBuf = Buffer.from(part.inlineData.data, 'base64');
+                pcmChunks.push(rawBuf);
+                params.onAudioChunk(part.inlineData.data, rawBuf);
+              }
+            }
+            if (msg.serverContent?.turnComplete) {
+              finish();
+            }
+          },
+          onerror: (err) => finish(err),
+          onclose: () => {
+            if (!settled) finish(sentStart ? undefined : new Error('Live TTS socket closed'));
+          },
+        },
+      })
+      .then((connected) => {
+        session = connected;
+        if (params.isAborted() || settled) {
+          finish();
+          return;
+        }
+        connected.sendClientContent({
+          turns: [{ role: 'user', parts: [{ text: params.spokenText }] }],
+          turnComplete: true,
+        });
+      })
+      .catch(finish);
+  });
+
+  return pcmChunks;
+}
+
 const ttsSchema = z.object({
   text: z.string().trim().min(1).max(1600),
   language: z.enum(['en-IN', 'ml-IN']).default('en-IN'),
   voiceId: z.string().trim().max(40).optional(),
 });
 
-// Low-latency progressive streaming TTS (Gemini 3.8 raw L16 PCM 24kHz mono 16-bit LE)
-// Starts delivering playable audio in ~0.6s instead of waiting 3-8s for a full WAV file.
+// Low-latency progressive streaming TTS (Gemini Live native Indian voices · 24kHz mono 16-bit LE PCM)
+// Delivers genuine Indian female teacher audio in ~650ms with no 10/day Free Tier TTS quota wall.
 app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response) => {
   const parsed = ttsSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -1588,8 +1708,10 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
   }
 
   let clientClosed = false;
-  req.on('close', () => {
-    clientClosed = true;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
   });
 
   try {
@@ -1602,7 +1724,7 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
       return;
     }
 
-    if (voice.engine === 'browser' || !voice.geminiModel || !voice.geminiVoice) {
+    if (voice.engine === 'browser') {
       res.json({ fallback: 'browser', voiceSource: 'browser', voiceId: voice.id, language });
       return;
     }
@@ -1632,14 +1754,13 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
       sendEvent('start', {
         sampleRate: cachedPcm.sampleRate,
         format: 'pcm_s16le',
-        model: voice.geminiModel,
+        model: 'gemini-4-live',
         voiceId: voice.id,
         voiceSource: 'gemini',
         cached: true,
       });
-      // Send in ~96KB chunks so playback begins on frame 1
       const fullBuf = Buffer.from(cachedPcm.pcmBase64, 'base64');
-      const chunkBytes = 48000; // 1 second of 24kHz 16-bit mono
+      const chunkBytes = 48000;
       for (let off = 0; off < fullBuf.length && !clientClosed; off += chunkBytes) {
         sendEvent('audio', { data: fullBuf.subarray(off, off + chunkBytes).toString('base64') });
       }
@@ -1648,80 +1769,40 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
       return;
     }
 
-    const audioAi = getGeminiAudioClient();
-    const style = language === 'ml-IN' ? voice.mlStyle : voice.enStyle;
-    const liteBlocked = (ttsModelCooldownUntil.get('gemini-3.8-flash-lite-tts') ?? 0) > Date.now();
-    // Prioritize gemini-3.8-flash-tts (measured 638ms TTFA); skip lite if cooling down
-    const candidateModels =
-      voice.geminiModel === 'gemini-3.8-flash-lite-tts' && !liteBlocked
-        ? ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']
-        : ['gemini-3.8-flash-tts', ...(liteBlocked ? [] : ['gemini-3.8-flash-lite-tts'])];
-
     const now = Date.now();
     let hitRateLimit = false;
     let streamedAnyAudio = false;
 
-    for (const modelName of candidateModels) {
-      if (clientClosed) break;
-      const blockedUntil = ttsModelCooldownUntil.get(modelName) ?? 0;
-      if (blockedUntil > now) {
-        hitRateLimit = true;
-        continue;
-      }
-
-      const pcmChunks: Buffer[] = [];
+    // 1. Primary path: Gemini 4 Live native Indian voices (en-in-* / ml-in-*)
+    const liveVoiceName = language === 'ml-IN' ? voice.liveVoiceMl : voice.liveVoiceEn;
+    const liveBlocked = (ttsModelCooldownUntil.get('gemini-4-live') ?? 0) > now;
+    if (liveVoiceName && !liveBlocked && !clientClosed) {
       try {
-        const stream = await audioAi.interactions.create({
-          model: modelName,
-          input: [
-            {
-              type: 'text',
-              text: spokenText,
-              annotations: [
-                {
-                  type: 'speech_metadata',
-                  style,
-                },
-              ],
-            },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                language,
-                voice: voice.geminiVoice,
-              },
-            ],
+        const pcmChunks = await streamGeminiLiveSpeech({
+          spokenText,
+          voiceName: liveVoiceName,
+          language,
+          gender: voice.gender,
+          isAborted: () => clientClosed,
+          onFirstAudio: () => {
+            streamedAnyAudio = true;
+            sendEvent('start', {
+              sampleRate: 24000,
+              format: 'pcm_s16le',
+              model: 'gemini-4-live',
+              voiceId: voice.id,
+              voiceSource: 'gemini',
+              cached: false,
+            });
           },
-          stream: true,
-          store: false,
+          onAudioChunk: (b64) => {
+            sendEvent('audio', { data: b64 });
+          },
         });
-
-        for await (const event of stream) {
-          if (clientClosed) break;
-          if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
-            if (!streamedAnyAudio) {
-              streamedAnyAudio = true;
-              sendEvent('start', {
-                sampleRate: 24000,
-                format: 'pcm_s16le',
-                model: modelName,
-                voiceId: voice.id,
-                voiceSource: 'gemini',
-                cached: false,
-              });
-            }
-            const rawChunk = Buffer.from(event.delta.data, 'base64');
-            pcmChunks.push(rawChunk);
-            sendEvent('audio', { data: event.delta.data });
-          }
-        }
 
         if (streamedAnyAudio) {
           if (!clientClosed && pcmChunks.length > 0) {
             const combined = Buffer.concat(pcmChunks);
-            // Only cache clips under ~2.2MB (~45s of 24kHz audio) to bound memory
             if (combined.length > 0 && combined.length < 2_200_000) {
               if (ttsPcmCache.size >= MAX_TTS_PCM_CACHE) {
                 const oldest = ttsPcmCache.keys().next().value;
@@ -1733,7 +1814,7 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
               });
             }
           }
-          sendEvent('done', { cached: false, model: modelName });
+          sendEvent('done', { cached: false, model: 'gemini-4-live' });
           if (!res.writableEnded) res.end();
           return;
         }
@@ -1744,16 +1825,113 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
           return;
         }
         const raw = err instanceof Error ? err.message : String(err ?? '');
-        const status =
-          (err as { status?: number; statusCode?: number })?.status ??
-          (err as { status?: number; statusCode?: number })?.statusCode;
-        if (status === 429 || /RESOURCE_EXHAUSTED|429|rate limit|too_many_requests/i.test(raw)) {
+        if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(raw)) {
           hitRateLimit = true;
-          ttsModelCooldownUntil.set(modelName, Date.now() + parseRetryMsFromError(err));
+          ttsModelCooldownUntil.set('gemini-4-live', Date.now() + 60_000);
+        } else {
+          console.warn('Gemini Live TTS stream fallback:', raw.slice(0, 180));
+        }
+      }
+    }
+
+    // 2. Secondary fallback: Gemini 3.8 TTS (strict 3.5s budget so 429 retries never stall 32s)
+    if (voice.geminiModel && voice.geminiVoice && !clientClosed) {
+      const audioAi = getGeminiAudioClient();
+      const style = language === 'ml-IN' ? voice.mlStyle : voice.enStyle;
+      const candidateModels = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
+
+      for (const modelName of candidateModels) {
+        if (clientClosed) break;
+        const blockedUntil = ttsModelCooldownUntil.get(modelName) ?? 0;
+        if (blockedUntil > Date.now()) {
+          hitRateLimit = true;
           continue;
         }
-        console.warn(`Gemini TTS stream failed for ${modelName}:`, raw.slice(0, 180));
-        continue;
+
+        const pcmChunks: Buffer[] = [];
+        try {
+          const streamPromise = audioAi.interactions.create({
+            model: modelName,
+            input: [
+              {
+                type: 'text',
+                text: spokenText,
+                annotations: [{ type: 'speech_metadata', style }],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [{ language, voice: voice.geminiVoice }],
+            },
+            stream: true,
+            store: false,
+          });
+          const stream = await Promise.race([
+            streamPromise,
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error(`TTS stream timeout for ${modelName}`)), 3500),
+            ),
+          ]);
+
+          for await (const event of stream) {
+            if (clientClosed) break;
+            if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
+              if (!streamedAnyAudio) {
+                streamedAnyAudio = true;
+                sendEvent('start', {
+                  sampleRate: 24000,
+                  format: 'pcm_s16le',
+                  model: modelName,
+                  voiceId: voice.id,
+                  voiceSource: 'gemini',
+                  cached: false,
+                });
+              }
+              const rawChunk = Buffer.from(event.delta.data, 'base64');
+              pcmChunks.push(rawChunk);
+              sendEvent('audio', { data: event.delta.data });
+            }
+          }
+
+          if (streamedAnyAudio) {
+            if (!clientClosed && pcmChunks.length > 0) {
+              const combined = Buffer.concat(pcmChunks);
+              if (combined.length > 0 && combined.length < 2_200_000) {
+                if (ttsPcmCache.size >= MAX_TTS_PCM_CACHE) {
+                  const oldest = ttsPcmCache.keys().next().value;
+                  if (oldest) ttsPcmCache.delete(oldest);
+                }
+                ttsPcmCache.set(cacheKey, {
+                  pcmBase64: combined.toString('base64'),
+                  sampleRate: 24000,
+                });
+              }
+            }
+            sendEvent('done', { cached: false, model: modelName });
+            if (!res.writableEnded) res.end();
+            return;
+          }
+        } catch (err) {
+          if (streamedAnyAudio) {
+            sendEvent('done', { partial: true });
+            if (!res.writableEnded) res.end();
+            return;
+          }
+          const raw = err instanceof Error ? err.message : String(err ?? '');
+          const status =
+            (err as { status?: number; statusCode?: number })?.status ??
+            (err as { status?: number; statusCode?: number })?.statusCode;
+          if (
+            status === 429 ||
+            /RESOURCE_EXHAUSTED|429|rate limit|too_many_requests|timeout/i.test(raw)
+          ) {
+            hitRateLimit = true;
+            ttsModelCooldownUntil.set(modelName, Date.now() + parseRetryMsFromError(err));
+            continue;
+          }
+          console.warn(`Gemini TTS stream failed for ${modelName}:`, raw.slice(0, 180));
+          continue;
+        }
       }
     }
 
@@ -1765,7 +1943,7 @@ app.post('/api/tts/stream', requireAuth, async (req: AuthRequest, res: Response)
         language,
         rateLimited: hitRateLimit,
         notice: hitRateLimit
-          ? 'Gemini Indian female voice quota reached for today — using device voice until reset.'
+          ? 'Gemini Indian female voice is cooling down — using device voice.'
           : 'Gemini voice is temporarily busy — using your device voice.',
       });
     }
@@ -1805,7 +1983,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
       return;
     }
 
-    if (voice.engine === 'browser' || !voice.geminiModel || !voice.geminiVoice) {
+    if (voice.engine === 'browser') {
       res.json({ fallback: 'browser', voiceId: voice.id, language });
       return;
     }
@@ -1816,7 +1994,6 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
       return;
     }
 
-    // Cache by voice persona + language + text so switching/failover reuses cached clips
     const cacheKey = `${voice.id}|${language}|${spokenText}`;
     const cached = ttsCache.get(cacheKey);
     if (cached) {
@@ -1826,7 +2003,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
         audioBase64: cached.audioBase64,
         mimeType: cached.mimeType,
         voiceId: voice.id,
-        model: voice.geminiModel,
+        model: 'gemini-4-live',
         voiceSource: 'gemini',
         language,
         cached: true,
@@ -1834,101 +2011,124 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
       return;
     }
 
-    const audioAi = getGeminiAudioClient();
-    const style = language === 'ml-IN' ? voice.mlStyle : voice.enStyle;
-    const altModel =
-      voice.geminiModel === 'gemini-3.8-flash-lite-tts'
-        ? 'gemini-3.8-flash-tts'
-        : 'gemini-3.8-flash-lite-tts';
-    // Always include studio model; prefer gemini-3.8-flash-tts when lite is cooling down or unavailable
-    const liteBlocked = (ttsModelCooldownUntil.get('gemini-3.8-flash-lite-tts') ?? 0) > Date.now();
-    const candidateModels =
-      voice.geminiModel === 'gemini-3.8-flash-lite-tts' && liteBlocked
-        ? ['gemini-3.8-flash-tts']
-        : [voice.geminiModel, altModel];
-    const now = Date.now();
     let hitRateLimit = false;
     let lastError: unknown = null;
 
-    for (const modelName of candidateModels) {
-      const blockedUntil = ttsModelCooldownUntil.get(modelName) ?? 0;
-      if (blockedUntil > now) {
-        hitRateLimit = true;
-        continue;
-      }
-      // lite fails over quickly (3.5s) because Free Tier 429s can stall; studio gets full 14s budget
-      const timeoutMs = modelName === 'gemini-3.8-flash-lite-tts' ? 3500 : 14000;
+    // 1. Primary path: Gemini 4 Live native Indian voices -> WAV
+    const liveVoiceName = language === 'ml-IN' ? voice.liveVoiceMl : voice.liveVoiceEn;
+    const liveBlocked = (ttsModelCooldownUntil.get('gemini-4-live') ?? 0) > Date.now();
+    if (liveVoiceName && !liveBlocked) {
       try {
-        const ttsPromise = audioAi.interactions.create({
-          model: modelName,
-          input: [
-            {
-              type: 'text',
-              text: spokenText,
-              annotations: [
-                {
-                  type: 'speech_metadata',
-                  style,
-                },
-              ],
-            },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                language,
-                voice: voice.geminiVoice,
-              },
-            ],
-          },
-          store: false,
-        });
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`TTS timeout for ${modelName}`)), timeoutMs),
-        );
-        const interaction = await Promise.race([ttsPromise, timeoutPromise]);
-
-        const audio = interaction.output_audio;
-        if (!audio?.data) {
-          lastError = new Error(`No audio returned from ${modelName}`);
-          continue;
-        }
-
-        const mimeType = audio.mime_type || 'audio/wav';
-        if (ttsCache.size >= MAX_TTS_CACHE) {
-          const oldestKey = ttsCache.keys().next().value;
-          if (oldestKey) ttsCache.delete(oldestKey);
-        }
-        ttsCache.set(cacheKey, { audioBase64: audio.data, mimeType });
-
-        res.json({
-          audioBase64: audio.data,
-          mimeType,
-          voiceId: voice.id,
-          model: modelName,
-          voiceSource: 'gemini',
+        const pcmChunks = await streamGeminiLiveSpeech({
+          spokenText,
+          voiceName: liveVoiceName,
           language,
-          failover: modelName !== voice.geminiModel,
-          cached: false,
+          gender: voice.gender,
+          isAborted: () => false,
+          onFirstAudio: () => {},
+          onAudioChunk: () => {},
         });
-        return;
+        if (pcmChunks.length > 0) {
+          const wavB64 = pcm24kToWavBase64(Buffer.concat(pcmChunks));
+          if (ttsCache.size >= MAX_TTS_CACHE) {
+            const oldestKey = ttsCache.keys().next().value;
+            if (oldestKey) ttsCache.delete(oldestKey);
+          }
+          ttsCache.set(cacheKey, { audioBase64: wavB64, mimeType: 'audio/wav' });
+          res.json({
+            audioBase64: wavB64,
+            mimeType: 'audio/wav',
+            voiceId: voice.id,
+            model: 'gemini-4-live',
+            voiceSource: 'gemini',
+            language,
+            cached: false,
+          });
+          return;
+        }
       } catch (err) {
         lastError = err;
         const raw = err instanceof Error ? err.message : String(err ?? '');
-        const status = (err as { status?: number; statusCode?: number })?.status ??
-          (err as { status?: number; statusCode?: number })?.statusCode;
-        if (status === 429 || /RESOURCE_EXHAUSTED|429|rate limit|too_many_requests/i.test(raw)) {
+        if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(raw)) {
           hitRateLimit = true;
-          ttsModelCooldownUntil.set(modelName, Date.now() + parseRetryMsFromError(err));
+          ttsModelCooldownUntil.set('gemini-4-live', Date.now() + 60_000);
+        }
+      }
+    }
+
+    // 2. Fallback: Gemini 3.8 TTS with strict 3.5s budget
+    if (voice.geminiModel && voice.geminiVoice) {
+      const audioAi = getGeminiAudioClient();
+      const style = language === 'ml-IN' ? voice.mlStyle : voice.enStyle;
+      const candidateModels = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
+
+      for (const modelName of candidateModels) {
+        const blockedUntil = ttsModelCooldownUntil.get(modelName) ?? 0;
+        if (blockedUntil > Date.now()) {
+          hitRateLimit = true;
           continue;
         }
-        if (/TTS timeout/i.test(raw) && modelName === 'gemini-3.8-flash-lite-tts') {
-          // Avoid stalling future requests on a hanging/rate-limited lite endpoint
-          ttsModelCooldownUntil.set(modelName, Date.now() + 10 * 60 * 1000);
+        try {
+          const ttsPromise = audioAi.interactions.create({
+            model: modelName,
+            input: [
+              {
+                type: 'text',
+                text: spokenText,
+                annotations: [{ type: 'speech_metadata', style }],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [{ language, voice: voice.geminiVoice }],
+            },
+            store: false,
+          });
+          const timeoutPromise = new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error(`TTS timeout for ${modelName}`)), 3500),
+          );
+          const interaction = await Promise.race([ttsPromise, timeoutPromise]);
+
+          const audio = interaction.output_audio;
+          if (!audio?.data) {
+            lastError = new Error(`No audio returned from ${modelName}`);
+            continue;
+          }
+
+          const mimeType = audio.mime_type || 'audio/wav';
+          if (ttsCache.size >= MAX_TTS_CACHE) {
+            const oldestKey = ttsCache.keys().next().value;
+            if (oldestKey) ttsCache.delete(oldestKey);
+          }
+          ttsCache.set(cacheKey, { audioBase64: audio.data, mimeType });
+
+          res.json({
+            audioBase64: audio.data,
+            mimeType,
+            voiceId: voice.id,
+            model: modelName,
+            voiceSource: 'gemini',
+            language,
+            failover: true,
+            cached: false,
+          });
+          return;
+        } catch (err) {
+          lastError = err;
+          const raw = err instanceof Error ? err.message : String(err ?? '');
+          const status =
+            (err as { status?: number; statusCode?: number })?.status ??
+            (err as { status?: number; statusCode?: number })?.statusCode;
+          if (
+            status === 429 ||
+            /RESOURCE_EXHAUSTED|429|rate limit|too_many_requests|timeout/i.test(raw)
+          ) {
+            hitRateLimit = true;
+            ttsModelCooldownUntil.set(modelName, Date.now() + parseRetryMsFromError(err));
+            continue;
+          }
           continue;
         }
-        continue;
       }
     }
 
@@ -1939,7 +2139,7 @@ app.post('/api/tts/speak', requireAuth, async (req: AuthRequest, res: Response) 
         voiceId: voice.id,
         language,
         rateLimited: true,
-        notice: 'Gemini Indian female voice quota reached for today — using device voice until reset.',
+        notice: 'Gemini Indian female voice is cooling down — using device voice.',
       });
       return;
     }

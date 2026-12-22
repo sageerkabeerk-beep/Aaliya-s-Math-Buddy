@@ -1,4 +1,4 @@
-export type TtsEngine = 'gemini-lite' | 'gemini-studio' | 'browser';
+export type TtsEngine = 'gemini-live' | 'gemini-lite' | 'gemini-studio' | 'browser';
 
 export interface VoiceModelOption {
   id: string;
@@ -6,6 +6,8 @@ export interface VoiceModelOption {
   shortLabel: string;
   description: string;
   engine: TtsEngine;
+  liveVoiceEn?: string;
+  liveVoiceMl?: string;
   geminiModel?: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
   geminiVoice?: 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
   accent: string;
@@ -23,42 +25,48 @@ export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
     id: 'studio:Kore',
     label: 'Meera · Indian Female Teacher (Natural HD)',
     shortLabel: 'Meera (Indian)',
-    description: 'Warm, expressive Indian English female school teacher from Kerala.',
-    engine: 'gemini-studio',
+    description: 'Warm, friendly Indian English female school teacher from Kerala.',
+    engine: 'gemini-live',
+    liveVoiceEn: 'en-in-csagent-5',
+    liveVoiceMl: 'ml-in-podcaster-1',
     geminiModel: 'gemini-3.8-flash-tts',
     geminiVoice: 'Kore',
     accent: 'Indian English (en-IN)',
     gender: 'female',
     enStyle:
-      'Speak as an authentic, warm, smiling Indian English female Grade 5 school teacher from Kerala, India. Natural South Indian English accent and melodic classroom intonation, soft conversational rhythm, gentle pauses between math steps, caring warmth — never monotone or robotic.',
+      'Speak as an authentic, warm, smiling Indian English female Grade 5 school teacher from Kerala, India. Natural South Indian English accent and melodic classroom intonation, soft conversational rhythm, caring warmth — never monotone or robotic.',
     mlStyle:
       'Speak as a warm, caring Kerala Malayalam female school teacher talking naturally to a 10-year-old girl with gentle tone, soft smile, and clear conversational pacing.',
     pitchHint: 1.0,
-    rateHint: 0.96,
+    rateHint: 0.98,
   },
   {
     id: 'studio:Zephyr',
     label: 'Ananya · Indian Female Teacher (Bright HD)',
     shortLabel: 'Ananya (Indian)',
     description: 'Cheerful, upbeat Indian English female teacher voice.',
-    engine: 'gemini-studio',
+    engine: 'gemini-live',
+    liveVoiceEn: 'en-in-podcaster-11',
+    liveVoiceMl: 'ml-in-podcaster-1',
     geminiModel: 'gemini-3.8-flash-tts',
     geminiVoice: 'Zephyr',
     accent: 'Indian English (en-IN)',
     gender: 'female',
     enStyle:
-      'Speak as a cheerful, approachable young Indian English female teacher from India. Natural Indian English accent, bright warm smile in the voice, lively human phrasing when explaining examples, never robotic or flat.',
+      'Speak as a cheerful, approachable Indian English female teacher from India. Natural Indian English accent, bright warm smile in the voice, lively human phrasing when explaining examples, never robotic or flat.',
     mlStyle:
       'Speak as a bright, friendly Kerala Malayalam female teacher speaking naturally and warmly to a Grade 5 student.',
     pitchHint: 1.02,
-    rateHint: 0.97,
+    rateHint: 0.99,
   },
   {
     id: 'lite:Kore',
-    label: 'Meera Fast · Indian Female (Low Latency)',
-    shortLabel: 'Meera Fast',
-    description: 'Fast Indian English female teacher voice with gentle pacing.',
-    engine: 'gemini-lite',
+    label: 'Meera Warm · Indian Female (Gentle)',
+    shortLabel: 'Meera Warm',
+    description: 'Warm, comforting Indian English female teacher voice.',
+    engine: 'gemini-live',
+    liveVoiceEn: 'en-in-assistant-3',
+    liveVoiceMl: 'ml-in-podcaster-1',
     geminiModel: 'gemini-3.8-flash-lite-tts',
     geminiVoice: 'Kore',
     accent: 'Indian English (en-IN)',
@@ -68,31 +76,35 @@ export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
     mlStyle:
       'Warm, natural Kerala Malayalam female school teacher speaking gently and clearly to a Grade 5 student.',
     pitchHint: 1.0,
-    rateHint: 0.96,
+    rateHint: 0.97,
   },
   {
     id: 'lite:Zephyr',
-    label: 'Ananya Fast · Indian Female (Low Latency)',
-    shortLabel: 'Ananya Fast',
-    description: 'Fast cheerful Indian English female teacher voice.',
-    engine: 'gemini-lite',
+    label: 'Kavya · Young Indian Female Teacher',
+    shortLabel: 'Kavya (Indian)',
+    description: 'Natural, clear young Indian English female teacher voice.',
+    engine: 'gemini-live',
+    liveVoiceEn: 'en-in-storyteller-1',
+    liveVoiceMl: 'ml-in-podcaster-1',
     geminiModel: 'gemini-3.8-flash-lite-tts',
     geminiVoice: 'Zephyr',
     accent: 'Indian English (en-IN)',
     gender: 'female',
     enStyle:
-      'Cheerful, bright, approachable Indian English female teacher. Clear Indian English cadence, warm and supportive.',
+      'Cheerful, bright, approachable young Indian English female teacher. Clear Indian English cadence, warm and supportive.',
     mlStyle:
       'Bright, friendly Kerala Malayalam female teacher speaking clearly and warmly to a Grade 5 student.',
     pitchHint: 1.02,
-    rateHint: 0.97,
+    rateHint: 0.98,
   },
   {
     id: 'lite:Puck',
     label: 'Arjun · Indian English Male Teacher',
     shortLabel: 'Arjun (Male)',
     description: 'Friendly, encouraging Indian English male teacher voice.',
-    engine: 'gemini-lite',
+    engine: 'gemini-live',
+    liveVoiceEn: 'en-in-advisor-5',
+    liveVoiceMl: 'ml-in-concierge-1',
     geminiModel: 'gemini-3.8-flash-lite-tts',
     geminiVoice: 'Puck',
     accent: 'Indian English (en-IN)',
@@ -102,7 +114,7 @@ export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
     mlStyle:
       'Friendly, calm Kerala Malayalam male teacher speaking clearly and gently to a Grade 5 student.',
     pitchHint: 0.98,
-    rateHint: 0.96,
+    rateHint: 0.97,
   },
   {
     id: 'browser:en-IN',
@@ -115,7 +127,7 @@ export const VOICE_MODEL_OPTIONS: VoiceModelOption[] = [
     enStyle: '',
     mlStyle: '',
     pitchHint: 1.0,
-    rateHint: 0.96,
+    rateHint: 0.98,
   },
 ];
 

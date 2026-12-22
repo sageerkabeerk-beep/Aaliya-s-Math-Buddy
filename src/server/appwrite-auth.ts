@@ -60,15 +60,23 @@ async function syncUserFromAppwrite(accountUser: {
       Boolean(configuredSuperAdmin) &&
       email === configuredSuperAdmin &&
       doc['role'] !== 'super_admin';
-    doc = (await tablesDB.updateRow(
-      databaseId,
-      COLLECTIONS.users,
-      String(doc['$id']),
-      {
-        lastLoginAt: new Date().toISOString(),
-        ...(promote ? { role: 'super_admin' } : {}),
-      },
-    )) as unknown as Record<string, unknown>;
+    if (promote) {
+      doc = (await tablesDB.updateRow(
+        databaseId,
+        COLLECTIONS.users,
+        String(doc['$id']),
+        {
+          lastLoginAt: new Date().toISOString(),
+          role: 'super_admin',
+        },
+      )) as unknown as Record<string, unknown>;
+    } else {
+      void tablesDB
+        .updateRow(databaseId, COLLECTIONS.users, String(doc['$id']), {
+          lastLoginAt: new Date().toISOString(),
+        })
+        .catch(() => {});
+    }
   }
 
   const user: AppUser = {
@@ -118,7 +126,7 @@ async function syncUserFromAppwrite(accountUser: {
   return { user, studentProfileId };
 }
 
-const AUTH_CACHE_TTL_MS = 60_000;
+const AUTH_CACHE_TTL_MS = 9 * 60_000;
 const AUTH_CACHE_MAX = 200;
 const authCache = new Map<
   string,
