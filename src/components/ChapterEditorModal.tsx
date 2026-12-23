@@ -16,22 +16,12 @@ import type {
   WorkedExample,
 } from '../types.ts';
 
-export interface ChapterDraftPrefill {
-  subject?: string;
-  title?: string;
-  summary?: string;
-  textbookTitle?: string;
-  startPage?: number;
-  endPage?: number;
-}
-
 interface ChapterEditorModalProps {
   isOpen: boolean;
   onClose: () => void;
   existingChapters: TextbookChapter[];
   editingChapter?: TextbookChapter | null;
   defaultSubject?: string;
-  initialDraft?: ChapterDraftPrefill | null;
   onSaved: (chapter: TextbookChapter) => void;
 }
 
@@ -56,7 +46,6 @@ export function ChapterEditorModal({
   existingChapters,
   editingChapter = null,
   defaultSubject,
-  initialDraft = null,
   onSaved,
 }: ChapterEditorModalProps) {
   const availableSubjects = collectSubjects(existingChapters, true);
@@ -113,12 +102,8 @@ export function ChapterEditorModal({
       setFormulas(editingChapter.formulas || []);
       setWorkedExamples(editingChapter.workedExamples || []);
     } else {
-      const initialSubj = normalizeSubjectName(
-        initialDraft?.subject ||
-          (defaultSubject && defaultSubject !== 'All'
-            ? defaultSubject
-            : existingChapters[0]?.subject || DEFAULT_SUBJECT),
-      );
+      const initialSubj =
+        defaultSubject && defaultSubject !== 'All' ? defaultSubject : 'Science';
       const inList = availableSubjects.some(
         (s) => s.toLowerCase() === initialSubj.toLowerCase(),
       );
@@ -129,15 +114,15 @@ export function ChapterEditorModal({
       const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
 
       setSubjectMode(inList ? 'preset' : 'custom');
-      setSubject(inList ? initialSubj : availableSubjects[0] || DEFAULT_SUBJECT);
+      setSubject(inList ? initialSubj : 'Science');
       setCustomSubject(inList ? '' : initialSubj);
       setChapterNumber(nextNum);
-      setTitle(initialDraft?.title ?? '');
-      setStartPage(initialDraft?.startPage ?? 1);
-      setEndPage(Math.max(initialDraft?.startPage ?? 1, initialDraft?.endPage ?? 12));
-      setTextbookTitle(initialDraft?.textbookTitle || preset.defaultTextbook);
+      setTitle('');
+      setStartPage(1);
+      setEndPage(12);
+      setTextbookTitle(preset.defaultTextbook);
       setVisualMode(preset.defaultVisualMode);
-      setSummary(initialDraft?.summary ?? '');
+      setSummary('');
       setMalayalamSummary('');
       setObjectivesText('');
       setKeyDefinitions([]);
@@ -145,7 +130,7 @@ export function ChapterEditorModal({
       setWorkedExamples([]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, editingChapter?.id, defaultSubject, initialDraft]);
+  }, [isOpen, editingChapter?.id, defaultSubject]);
 
   if (!isOpen) return null;
 
