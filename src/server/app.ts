@@ -287,10 +287,7 @@ app.get('/api/chapters', async (req: Request, res: Response) => {
     const list = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
       Query.limit(200),
     ]);
-    const allChapters =
-      list.rows.length > 0
-        ? list.rows.map((d) => mapChapterDoc(d as unknown as Record<string, unknown>))
-        : staticChaptersFallback();
+    const allChapters = list.rows.map((d) => mapChapterDoc(d as unknown as Record<string, unknown>));
     const subjects = collectSubjects(allChapters);
     allChapters.sort((a, b) => {
       const sa = subjects.findIndex((s) => s.toLowerCase() === a.subject.toLowerCase());
@@ -596,6 +593,17 @@ app.delete(
     try {
       const { tablesDB, databaseId } = getAdminAppwrite();
       await tablesDB.deleteRow(databaseId, COLLECTIONS.textbookChapters, chapterId);
+      const linkedQuestions = await tablesDB
+        .listRows(databaseId, COLLECTIONS.quizQuestions, [
+          Query.equal('chapterId', chapterId),
+          Query.limit(200),
+        ])
+        .catch(() => ({ rows: [] as Array<{ $id: string }> }));
+      await Promise.allSettled(
+        linkedQuestions.rows.map((q) =>
+          tablesDB.deleteRow(databaseId, COLLECTIONS.quizQuestions, String(q.$id)),
+        ),
+      );
       invalidateChapterCache();
       await recordAuditLog({
         actorUserId: req.appUser!.id,
@@ -608,6 +616,87 @@ app.delete(
     } catch (error) {
       console.error('Delete chapter error:', error);
       res.status(500).json({ error: 'Unable to delete chapter.' });
+    }
+  },
+);
+
+app.delete(
+  '/api/subjects/:subject',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    const rawSubject = String(req.params['subject'] ?? '').trim();
+    if (!rawSubject) {
+      res.status(400).json({ error: 'Subject name is required.' });
+      return;
+    }
+    const targetSubject = normalizeSubjectName(rawSubject);
+    const deleteUploads = String(req.query['deleteUploads'] ?? 'true') !== 'false';
+    try {
+      const { tablesDB, storage, databaseId, bucketId } = getAdminAppwrite();
+      const chList = await tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [
+        Query.limit(250),
+      ]);
+      const matchingChapters = chList.rows.filter((row) => {
+        const rec = row as unknown as Record<string, unknown>;
+        const subj = normalizeSubjectName(rec['subject'] ? String(rec['subject']) : DEFAULT_SUBJECT);
+        return subj.toLowerCase() === targetSubject.toLowerCase();
+      });
+
+      let deletedChaptersCount = 0;
+      for (const ch of matchingChapters) {
+        const chId = String(ch.$id);
+        await tablesDB.deleteRow(databaseId, COLLECTIONS.textbookChapters, chId);
+        deletedChaptersCount += 1;
+        const linkedQuestions = await tablesDB
+          .listRows(databaseId, COLLECTIONS.quizQuestions, [
+            Query.equal('chapterId', chId),
+            Query.limit(200),
+          ])
+          .catch(() => ({ rows: [] as Array<{ $id: string }> }));
+        await Promise.allSettled(
+          linkedQuestions.rows.map((q) =>
+            tablesDB.deleteRow(databaseId, COLLECTIONS.quizQuestions, String(q.$id)),
+          ),
+        );
+      }
+
+      let deletedUploadsCount = 0;
+      if (deleteUploads) {
+        const upList = await tablesDB
+          .listRows(databaseId, COLLECTIONS.textbookUploads, [Query.limit(100)])
+          .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
+        for (const up of upList.rows) {
+          const rec = up as unknown as Record<string, unknown>;
+          const upSubj = normalizeSubjectName(rec['subject'] ? String(rec['subject']) : DEFAULT_SUBJECT);
+          if (upSubj.toLowerCase() !== targetSubject.toLowerCase()) continue;
+          const storageFileId = String(rec['storageFileId'] ?? '').trim();
+          if (storageFileId) {
+            await storage.deleteFile(bucketId, storageFileId).catch(() => {});
+          }
+          await tablesDB.deleteRow(databaseId, COLLECTIONS.textbookUploads, String(rec['$id']));
+          deletedUploadsCount += 1;
+        }
+      }
+
+      invalidateChapterCache();
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'subject_deleted',
+        targetType: 'subject',
+        targetId: targetSubject,
+        details: { deletedChaptersCount, deletedUploadsCount },
+      });
+      res.json({
+        deleted: true,
+        subject: targetSubject,
+        deletedChaptersCount,
+        deletedUploadsCount,
+      });
+    } catch (error) {
+      console.error('Delete subject error:', error);
+      res.status(500).json({ error: 'Unable to remove subject and its textbooks.' });
     }
   },
 );
@@ -3750,6 +3839,44 @@ app.get('/api/textbooks/uploads', requireAuth, async (_req: AuthRequest, res: Re
     res.status(500).json({ error: 'Unable to load uploaded materials.' });
   }
 });
+
+app.delete(
+  '/api/textbooks/uploads/:id',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthRequest, res: Response) => {
+    const uploadId = String(req.params['id'] ?? '').trim();
+    if (!uploadId) {
+      res.status(400).json({ error: 'Upload ID is required.' });
+      return;
+    }
+    try {
+      const { tablesDB, storage, databaseId, bucketId } = getAdminAppwrite();
+      const doc = (await tablesDB.getRow(
+        databaseId,
+        COLLECTIONS.textbookUploads,
+        uploadId,
+      )) as unknown as Record<string, unknown>;
+      const storageFileId = String(doc['storageFileId'] ?? '').trim();
+      if (storageFileId) {
+        await storage.deleteFile(bucketId, storageFileId).catch(() => {});
+      }
+      await tablesDB.deleteRow(databaseId, COLLECTIONS.textbookUploads, uploadId);
+      await recordAuditLog({
+        actorUserId: req.appUser!.id,
+        actorEmail: req.appUser!.email,
+        action: 'textbook_upload_deleted',
+        targetType: 'textbook_uploads',
+        targetId: uploadId,
+        details: { title: String(doc['title'] ?? ''), subject: String(doc['subject'] ?? '') },
+      });
+      res.json({ deleted: true, id: uploadId });
+    } catch (error) {
+      console.error('Delete textbook upload error:', error);
+      res.status(500).json({ error: 'Unable to delete uploaded textbook file.' });
+    }
+  },
+);
 
 app.post(
   '/api/textbooks/upload',

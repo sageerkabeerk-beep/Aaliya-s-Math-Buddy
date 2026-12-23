@@ -120,7 +120,7 @@ export function collectSubjects(
       if (!seen.has(key)) seen.set(key, preset.name);
     }
   }
-  if (seen.size === 0) return [DEFAULT_SUBJECT];
+  if (seen.size === 0) return includeEmpty ? [DEFAULT_SUBJECT] : [];
   const values = Array.from(seen.values());
   values.sort((a, b) => {
     const ia = SUBJECT_PRESETS.findIndex((p) => p.name.toLowerCase() === a.toLowerCase());

@@ -68,7 +68,14 @@ export default function App() {
         setActiveChapterId(focusChapterId);
       } else if (list[0]) {
         setActiveChapterId((prev) => (prev && list.some((c) => c.id === prev) ? prev : list[0]!.id));
+      } else {
+        setActiveChapterId(null);
       }
+      setHomeSubject((prev) =>
+        prev === 'All' || list.some((c) => c.subject.toLowerCase() === prev.toLowerCase())
+          ? prev
+          : 'All',
+      );
     } catch {
       // keep existing chapters
     }
@@ -580,7 +587,9 @@ export default function App() {
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <h2 className="font-display text-xl font-semibold">
                   {homeSubject === 'All'
-                    ? `${chapters.length || 17} Chapters · ${collectSubjects(chapters).join(' & ')}`
+                    ? chapters.length > 0
+                      ? `${chapters.length} Chapters · ${collectSubjects(chapters).join(' & ')}`
+                      : 'No Textbooks Added Yet'
                     : `${homeSubject} · ${getSubjectPreset(homeSubject).defaultTextbook}`}
                 </h2>
                 <button
@@ -670,22 +679,53 @@ export default function App() {
           </div>
         )}
 
-        {page === 'classroom' && activeChapter && authUser && (
-          <ClassroomView
-            chapters={chapters}
-            activeChapter={activeChapter}
-            onSelectChapter={(ch) => setActiveChapterId(ch.id)}
-            aiConfig={aiConfig}
-            progress={progress}
-            onProgressUpdated={loadAccountData}
-            studentName={studentName}
-            reducedMotion={reducedMotion}
-            onToggleReducedMotion={() => setReducedMotion((v) => !v)}
-            onGoToPractice={(chId) => {
-              setPracticeChapterId(chId);
-              setPage('practice');
-            }}
-          />
+        {page === 'classroom' && authUser && (
+          activeChapter ? (
+            <ClassroomView
+              chapters={chapters}
+              activeChapter={activeChapter}
+              onSelectChapter={(ch) => setActiveChapterId(ch.id)}
+              aiConfig={aiConfig}
+              progress={progress}
+              onProgressUpdated={loadAccountData}
+              studentName={studentName}
+              reducedMotion={reducedMotion}
+              onToggleReducedMotion={() => setReducedMotion((v) => !v)}
+              onGoToPractice={(chId) => {
+                setPracticeChapterId(chId);
+                setPage('practice');
+              }}
+            />
+          ) : (
+            <div className="max-w-xl mx-auto my-12 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-8 text-center space-y-4">
+              <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
+                No Textbooks or Chapters Added Yet
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                {isAdmin
+                  ? 'Add a subject, chapter, or upload a textbook PDF in Textbook or Admin to start teaching.'
+                  : 'Ask your school admin or parent to add subjects and textbooks for your class.'}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => navigate('textbook')}
+                  className="px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800"
+                >
+                  Open Textbook Library
+                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('admin')}
+                    className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Open Admin Console
+                  </button>
+                )}
+              </div>
+            </div>
+          )
         )}
 
         {page === 'textbook' && (

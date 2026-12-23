@@ -1,7 +1,17 @@
 import { useEffect, useState } from 'react';
-import { Download, Pencil, Plus, Trash2 } from 'lucide-react';
-import { authFetch, changeMyPassword } from '../lib/appwrite.ts';
-import { collectSubjects, getSubjectPreset } from '../lib/subjects.ts';
+import { Download, FileUp, Pencil, Plus, Trash2 } from 'lucide-react';
+import {
+  authFetch,
+  changeMyPassword,
+  isAppwriteClientConfigured,
+  uploadTextbookFileDirect,
+} from '../lib/appwrite.ts';
+import {
+  collectSubjects,
+  DEFAULT_SUBJECT,
+  getSubjectPreset,
+  normalizeSubjectName,
+} from '../lib/subjects.ts';
 import { resolveVoiceModel, VOICE_MODEL_OPTIONS } from '../lib/voice-models.ts';
 import type {
   AiConfig,
@@ -10,9 +20,10 @@ import type {
   LearningHistoryRow,
   StudentProfile,
   TextbookChapter,
+  TextbookUploadRow,
   UserRole,
 } from '../types.ts';
-import { ChapterEditorModal } from './ChapterEditorModal.tsx';
+import { ChapterEditorModal, type ChapterDraftPrefill } from './ChapterEditorModal.tsx';
 
 interface AdminConsoleViewProps {
   currentUser: AppUser;
@@ -40,7 +51,20 @@ export function AdminConsoleView({
   const [tab, setTab] = useState<'overview' | 'subjects' | 'users' | 'ai' | 'settings' | 'homework' | 'audit'>('overview');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingChapter, setEditingChapter] = useState<TextbookChapter | null>(null);
+  const [draftPrefill, setDraftPrefill] = useState<ChapterDraftPrefill | null>(null);
   const [chapterSubjectFilter, setChapterSubjectFilter] = useState('All');
+  const [confirmDeleteChapterId, setConfirmDeleteChapterId] = useState<string | null>(null);
+  const [confirmDeleteSubject, setConfirmDeleteSubject] = useState<string | null>(null);
+  const [deletingSubject, setDeletingSubject] = useState(false);
+  const [uploads, setUploads] = useState<TextbookUploadRow[]>([]);
+  const [bucketId, setBucketId] = useState('textbooks');
+  const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadSubjectMode, setUploadSubjectMode] = useState<'preset' | 'custom'>('preset');
+  const [uploadSubject, setUploadSubject] = useState<string>(DEFAULT_SUBJECT);
+  const [customUploadSubject, setCustomUploadSubject] = useState('');
+  const [materialType, setMaterialType] = useState<'textbook' | 'worksheet' | 'exam_paper' | 'school_note'>('textbook');
+  const [uploading, setUploading] = useState(false);
+  const [uploadPct, setUploadPct] = useState(0);
   const [counts, setCounts] = useState({ users: 0, students: 0, quizzesCompleted: 0, uploads: 0, averageAccuracyPct: 0 });
   const [students, setStudents] = useState<StudentProfile[]>([]);
   const [recentActivity, setRecentActivity] = useState<LearningHistoryRow[]>([]);
@@ -83,9 +107,11 @@ export function AdminConsoleView({
 
   const loadAll = async () => {
     try {
-      const [ovRes, uRes] = await Promise.all([
+      const [ovRes, uRes, upRes, metaRes] = await Promise.all([
         authFetch('/api/admin/overview'),
         authFetch('/api/admin/users'),
+        authFetch('/api/textbooks/uploads'),
+        fetch('/api/public/meta'),
       ]);
       if (ovRes.ok) {
         const ov = await ovRes.json();
@@ -109,6 +135,16 @@ export function AdminConsoleView({
         const u = await uRes.json();
         setUsersList(u.users ?? []);
       }
+      if (upRes.ok) {
+        const up = await upRes.json();
+        setUploads(up.uploads ?? []);
+      }
+      if (metaRes.ok) {
+        const meta = await metaRes.json().catch(() => null);
+        if (meta && typeof meta.storageBucketId === 'string' && meta.storageBucketId.trim()) {
+          setBucketId(meta.storageBucketId.trim());
+        }
+      }
       if (isSuperAdmin) {
         const logRes = await authFetch('/api/admin/audit-logs');
         if (logRes.ok) {
@@ -119,6 +155,176 @@ export function AdminConsoleView({
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Unable to load admin data.');
     }
+  };
+
+  const handleDeleteChapter = async (ch: TextbookChapter) => {
+    setNotice('');
+    try {
+      const res = await authFetch(`/api/chapters/${ch.id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data.error || 'Unable to delete chapter.', 'error');
+        return;
+      }
+      setConfirmDeleteChapterId(null);
+      showNotice(`Deleted ${ch.subject} Chapter ${ch.chapterNumber}: ${ch.title}.`, 'success');
+      onChaptersChanged?.();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Unable to delete chapter.', 'error');
+    }
+  };
+
+  const handleDeleteSubject = async (subjectName: string) => {
+    setDeletingSubject(true);
+    setNotice('');
+    try {
+      const res = await authFetch(
+        `/api/subjects/${encodeURIComponent(subjectName)}?deleteUploads=true`,
+        { method: 'DELETE' },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data.error || 'Unable to remove subject.', 'error');
+        return;
+      }
+      setConfirmDeleteSubject(null);
+      setChapterSubjectFilter('All');
+      setUploads((prev) =>
+        prev.filter(
+          (u) => (u.subject || DEFAULT_SUBJECT).toLowerCase() !== subjectName.toLowerCase(),
+        ),
+      );
+      showNotice(
+        `Removed "${subjectName}" (${Number(data.deletedChaptersCount ?? 0)} chapter(s) and ${Number(data.deletedUploadsCount ?? 0)} uploaded file(s)).`,
+        'success',
+      );
+      onChaptersChanged?.();
+      void loadAll();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Unable to remove subject.', 'error');
+    } finally {
+      setDeletingSubject(false);
+    }
+  };
+
+  const handleAdminUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      showNotice('Please choose a file under 50 MB.', 'error');
+      e.target.value = '';
+      return;
+    }
+    if (uploadSubjectMode === 'custom' && customUploadSubject.trim().length < 2) {
+      showNotice('Please enter a subject name before uploading.', 'error');
+      e.target.value = '';
+      return;
+    }
+    const targetSubject = normalizeSubjectName(
+      uploadSubjectMode === 'custom' ? customUploadSubject : uploadSubject,
+    );
+    const effectiveTitle = uploadTitle.trim() || file.name;
+    setUploading(true);
+    setUploadPct(0);
+    setNotice('');
+    try {
+      let data: { upload: TextbookUploadRow; error?: string };
+      if (isAppwriteClientConfigured) {
+        try {
+          const uploaded = await uploadTextbookFileDirect({
+            file,
+            bucketId,
+            onProgress: (pct) => setUploadPct(pct),
+          });
+          const regRes = await authFetch('/api/textbooks/register', {
+            method: 'POST',
+            body: JSON.stringify({
+              storageFileId: uploaded.$id,
+              title: effectiveTitle,
+              subject: targetSubject,
+              materialType,
+              chapterId: '',
+            }),
+          });
+          data = await regRes.json();
+          if (!regRes.ok) throw new Error(data.error || 'Could not register uploaded file.');
+        } catch (directErr) {
+          const code = (directErr as { code?: number })?.code;
+          if ((code === 401 || code === 403) && file.size <= 4 * 1024 * 1024) {
+            const formData = new FormData();
+            formData.append('file', file);
+            formData.append('title', effectiveTitle);
+            formData.append('subject', targetSubject);
+            formData.append('materialType', materialType);
+            const res = await authFetch('/api/textbooks/upload', { method: 'POST', body: formData });
+            data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Upload failed.');
+          } else {
+            throw directErr;
+          }
+        }
+      } else {
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('title', effectiveTitle);
+        formData.append('subject', targetSubject);
+        formData.append('materialType', materialType);
+        const res = await authFetch('/api/textbooks/upload', { method: 'POST', body: formData });
+        data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Upload failed.');
+      }
+      setUploads((prev) => [data.upload, ...prev]);
+      setUploadTitle('');
+      showNotice(`Uploaded "${effectiveTitle}" under ${targetSubject}.`, 'success');
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Unable to upload textbook file.', 'error');
+    } finally {
+      setUploading(false);
+      setUploadPct(0);
+      e.target.value = '';
+    }
+  };
+
+  const handleDeleteUpload = async (u: TextbookUploadRow) => {
+    setNotice('');
+    try {
+      const res = await authFetch(`/api/textbooks/uploads/${u.id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data.error || 'Unable to delete uploaded file.', 'error');
+        return;
+      }
+      setUploads((prev) => prev.filter((item) => item.id !== u.id));
+      showNotice(`Deleted uploaded textbook "${u.title}".`, 'success');
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Unable to delete uploaded file.', 'error');
+    }
+  };
+
+  const handleCreateChapterFromUpload = (u: TextbookUploadRow) => {
+    const analysis = u.aiAnalysisJson ?? {};
+    const detectedTitle =
+      typeof analysis['detectedChapterTitle'] === 'string' && analysis['detectedChapterTitle'].trim()
+        ? analysis['detectedChapterTitle'].trim()
+        : u.title;
+    const detectedSummary =
+      typeof analysis['summary'] === 'string' && analysis['summary'].trim()
+        ? analysis['summary'].trim()
+        : `Lesson notes from uploaded ${u.subject} material "${u.title}".`;
+    const pageMatch = String(u.extractedPageRef || '').match(/(\d+)\s*[-–to]+\s*(\d+)/i);
+    const startPage = pageMatch ? Math.max(1, Number(pageMatch[1])) : 1;
+    const endPage = pageMatch ? Math.max(startPage, Number(pageMatch[2])) : 12;
+
+    setEditingChapter(null);
+    setDraftPrefill({
+      subject: u.subject || DEFAULT_SUBJECT,
+      title: detectedTitle.slice(0, 160),
+      summary: detectedSummary.slice(0, 3500),
+      textbookTitle: `${u.subject || DEFAULT_SUBJECT} Textbook`,
+      startPage,
+      endPage,
+    });
+    setEditorOpen(true);
   };
 
   useEffect(() => {
@@ -841,31 +1047,47 @@ export function AdminConsoleView({
       )}
 
       {tab === 'subjects' && (
-        <div className="space-y-4">
+        <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-display font-semibold text-base">Subjects &amp; Chapters</h2>
+              <h2 className="font-display font-semibold text-base">Subjects, Chapters &amp; Textbooks</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Add Science, English, Social Studies, Malayalam, Hindi, Computers, or any custom subject.
+                Add, upload, edit, or completely remove any subject and its chapters when moving classes.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setEditingChapter(null);
-                setEditorOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-teal-700 text-white hover:bg-teal-800"
-            >
-              <Plus className="w-4 h-4" />
-              Add Subject / Chapter
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {chapterSubjectFilter !== 'All' && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteSubject(chapterSubjectFilter)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-red-300 dark:border-red-900 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Remove {chapterSubjectFilter}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingChapter(null);
+                  setDraftPrefill(null);
+                  setEditorOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-teal-700 text-white hover:bg-teal-800"
+              >
+                <Plus className="w-4 h-4" />
+                Add Subject / Chapter
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setChapterSubjectFilter('All')}
+              onClick={() => {
+                setChapterSubjectFilter('All');
+                setConfirmDeleteSubject(null);
+              }}
               className={`px-3 py-1 text-xs font-medium rounded-lg border ${
                 chapterSubjectFilter === 'All'
                   ? 'bg-teal-700 text-white border-teal-700'
@@ -880,7 +1102,12 @@ export function AdminConsoleView({
                 <button
                   key={subj}
                   type="button"
-                  onClick={() => setChapterSubjectFilter(subj)}
+                  onClick={() => {
+                    setChapterSubjectFilter(subj);
+                    setUploadSubjectMode('preset');
+                    setUploadSubject(subj);
+                    setConfirmDeleteSubject(null);
+                  }}
                   className={`px-3 py-1 text-xs font-medium rounded-lg border ${
                     chapterSubjectFilter.toLowerCase() === subj.toLowerCase()
                       ? 'bg-teal-700 text-white border-teal-700'
@@ -893,76 +1120,225 @@ export function AdminConsoleView({
             })}
           </div>
 
+          {confirmDeleteSubject && (
+            <div className="p-3.5 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 flex flex-wrap items-center justify-between gap-3 text-xs text-red-900 dark:text-red-200">
+              <span>
+                Remove <strong>{confirmDeleteSubject}</strong> along with all of its chapters and uploaded files?
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={deletingSubject}
+                  onClick={() => handleDeleteSubject(confirmDeleteSubject)}
+                  className="px-3.5 py-1.5 rounded-lg bg-red-700 text-white font-semibold hover:bg-red-800 disabled:opacity-50"
+                >
+                  {deletingSubject ? 'Removing...' : 'Confirm Remove Subject'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteSubject(null)}
+                  className="px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-800"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                  <th className="py-2.5 px-4 font-medium">Subject</th>
-                  <th className="py-2.5 px-3 font-medium">Ch.</th>
-                  <th className="py-2.5 px-3 font-medium">Title</th>
-                  <th className="py-2.5 px-3 font-medium">Pages</th>
-                  <th className="py-2.5 px-4 font-medium text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {chapters
-                  .filter(
-                    (ch) =>
-                      chapterSubjectFilter === 'All' ||
-                      ch.subject.toLowerCase() === chapterSubjectFilter.toLowerCase(),
-                  )
-                  .map((ch) => (
-                    <tr key={ch.id}>
-                      <td className="py-2.5 px-4">
-                        <span
-                          className={`inline-block px-2 py-0.5 text-[11px] font-medium rounded-md border ${getSubjectPreset(ch.subject).badgeClass}`}
-                        >
-                          {ch.subject}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-num text-xs">{ch.chapterNumber}</td>
-                      <td className="py-2.5 px-3 font-medium">{ch.title}</td>
-                      <td className="py-2.5 px-3 font-mono-num text-xs text-slate-500">
-                        {ch.startPage}–{ch.endPage}
-                      </td>
-                      <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingChapter(ch);
-                            setEditorOpen(true);
-                          }}
-                          className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          <Pencil className="w-3 h-3" />
-                          Edit
-                        </button>
-                        {!ch.id.startsWith('ch-') && (
+            {chapters.filter(
+              (ch) =>
+                chapterSubjectFilter === 'All' ||
+                ch.subject.toLowerCase() === chapterSubjectFilter.toLowerCase(),
+            ).length === 0 ? (
+              <div className="p-6 text-center text-sm text-slate-500">
+                No chapters added yet. Click <strong>Add Subject / Chapter</strong> or upload a textbook PDF below.
+              </div>
+            ) : (
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                    <th className="py-2.5 px-4 font-medium">Subject</th>
+                    <th className="py-2.5 px-3 font-medium">Ch.</th>
+                    <th className="py-2.5 px-3 font-medium">Title</th>
+                    <th className="py-2.5 px-3 font-medium">Pages</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {chapters
+                    .filter(
+                      (ch) =>
+                        chapterSubjectFilter === 'All' ||
+                        ch.subject.toLowerCase() === chapterSubjectFilter.toLowerCase(),
+                    )
+                    .map((ch) => (
+                      <tr key={ch.id}>
+                        <td className="py-2.5 px-4">
+                          <span
+                            className={`inline-block px-2 py-0.5 text-[11px] font-medium rounded-md border ${getSubjectPreset(ch.subject).badgeClass}`}
+                          >
+                            {ch.subject}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-num text-xs">{ch.chapterNumber}</td>
+                        <td className="py-2.5 px-3 font-medium">{ch.title}</td>
+                        <td className="py-2.5 px-3 font-mono-num text-xs text-slate-500">
+                          {ch.startPage}–{ch.endPage}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
                           <button
                             type="button"
-                            onClick={async () => {
-                              const res = await authFetch(`/api/chapters/${ch.id}`, {
-                                method: 'DELETE',
-                              });
-                              if (res.ok) {
-                                showNotice(`Deleted ${ch.subject} Chapter ${ch.chapterNumber}.`, 'success');
-                                onChaptersChanged?.();
-                              } else {
-                                const err = await res.json().catch(() => ({}));
-                                showNotice(err.error || 'Unable to delete chapter.', 'error');
-                              }
+                            onClick={() => {
+                              setEditingChapter(ch);
+                              setDraftPrefill(null);
+                              setEditorOpen(true);
                             }}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
                           >
-                            <Trash2 className="w-3 h-3" />
-                            Delete
+                            <Pencil className="w-3 h-3" />
+                            Edit
                           </button>
-                        )}
-                      </td>
-                    </tr>
+                          {confirmDeleteChapterId === ch.id ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteChapter(ch)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md bg-red-700 text-white hover:bg-red-800"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteChapterId(null)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteChapterId(ch.id)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#151E29] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display font-semibold text-base">Upload &amp; Remove Textbook Files</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Upload PDF or image textbooks for any class/subject, create chapters from them, or delete old files.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUploadSubjectMode((m) => (m === 'preset' ? 'custom' : 'preset'))}
+                className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline"
+              >
+                {uploadSubjectMode === 'preset' ? '+ Enter custom subject' : 'Choose from subject list'}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <input
+                type="text"
+                value={uploadTitle}
+                onChange={(e) => setUploadTitle(e.target.value)}
+                placeholder="Textbook title (e.g., Grade 6 Science)"
+                className="sm:col-span-2 px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+              />
+              {uploadSubjectMode === 'preset' ? (
+                <select
+                  value={uploadSubject}
+                  onChange={(e) => setUploadSubject(e.target.value)}
+                  aria-label="Admin upload subject"
+                  className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                >
+                  {collectSubjects(chapters, true).map((subj) => (
+                    <option key={subj} value={subj}>
+                      {subj}
+                    </option>
                   ))}
-              </tbody>
-            </table>
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={customUploadSubject}
+                  onChange={(e) => setCustomUploadSubject(e.target.value)}
+                  placeholder="Custom subject name..."
+                  className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+                />
+              )}
+              <select
+                value={materialType}
+                onChange={(e) => setMaterialType(e.target.value as typeof materialType)}
+                className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D131A]"
+              >
+                <option value="textbook">Textbook PDF</option>
+                <option value="worksheet">Worksheet</option>
+                <option value="exam_paper">Exam Paper</option>
+                <option value="school_note">School Note</option>
+              </select>
+            </div>
+            <label className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-teal-700 text-white hover:bg-teal-800 cursor-pointer">
+              <FileUp className="w-4 h-4" />
+              {uploading
+                ? uploadPct > 0 && uploadPct < 100
+                  ? `Uploading ${uploadPct}%...`
+                  : 'Saving & analyzing...'
+                : 'Upload Textbook PDF / Image'}
+              <input
+                type="file"
+                accept="application/pdf,image/png,image/jpeg,image/webp"
+                disabled={uploading}
+                onChange={handleAdminUploadFile}
+                className="hidden"
+              />
+            </label>
+
+            {uploads.length > 0 && (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 pt-2 border-t border-slate-100 dark:border-slate-800">
+                {uploads.map((u) => (
+                  <div key={u.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm">
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">{u.title}</div>
+                      <div className="text-xs text-slate-500 font-mono-num">
+                        {u.subject || DEFAULT_SUBJECT} · {u.materialType} · {Math.round(u.fileSize / 1024)} KB
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleCreateChapterFromUpload(u)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/30"
+                      >
+                        <Plus className="w-3 h-3" />
+                        Create Chapter
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteUpload(u)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1000,10 +1376,16 @@ export function AdminConsoleView({
         onClose={() => {
           setEditorOpen(false);
           setEditingChapter(null);
+          setDraftPrefill(null);
         }}
         existingChapters={chapters}
         editingChapter={editingChapter}
-        defaultSubject={chapterSubjectFilter !== 'All' ? chapterSubjectFilter : 'Science'}
+        initialDraft={draftPrefill}
+        defaultSubject={
+          chapterSubjectFilter !== 'All'
+            ? chapterSubjectFilter
+            : chapters[0]?.subject || DEFAULT_SUBJECT
+        }
         onSaved={(saved) => {
           showNotice(`Saved ${saved.subject} Chapter ${saved.chapterNumber}: ${saved.title}.`, 'success');
           onChaptersChanged?.();

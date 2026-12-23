@@ -9,7 +9,6 @@ import type {
 } from '../types.ts';
 import {
   DEFAULT_DAILY_SCHEDULE,
-  EXTRA_SUBJECT_CHAPTERS_SEED,
   SUPPLEMENTARY_QUESTIONS_SEED,
   TEXTBOOK_AUTHOR,
   TEXTBOOK_CHAPTERS_SEED,
@@ -127,7 +126,7 @@ export function mapChapterDoc(doc: Record<string, unknown>) {
 }
 
 export function staticChaptersFallback() {
-  const mathChapters = TEXTBOOK_CHAPTERS_SEED.map((ch) => ({
+  return TEXTBOOK_CHAPTERS_SEED.map((ch) => ({
     id: `ch-${ch.chapterNumber}`,
     subject: DEFAULT_SUBJECT,
     chapterNumber: ch.chapterNumber,
@@ -145,25 +144,6 @@ export function staticChaptersFallback() {
     formulas: ch.formulas,
     workedExamples: ch.workedExamples,
   }));
-  const extraChapters = EXTRA_SUBJECT_CHAPTERS_SEED.map((ch) => ({
-    id: ch.id,
-    subject: ch.subject,
-    chapterNumber: ch.chapterNumber,
-    title: ch.title,
-    startPage: ch.startPage,
-    endPage: ch.endPage,
-    textbookTitle: ch.textbookTitle,
-    author: ch.author,
-    publisher: ch.publisher,
-    summary: ch.summary,
-    malayalamSummary: ch.malayalamSummary,
-    visualMode: ch.visualMode,
-    learningObjectives: ch.learningObjectives,
-    keyDefinitions: ch.keyDefinitions,
-    formulas: ch.formulas,
-    workedExamples: ch.workedExamples,
-  }));
-  return [...mathChapters, ...extraChapters];
 }
 
 const CHAPTER_CACHE_TTL_MS = 5 * 60_000;
@@ -224,10 +204,7 @@ export async function resolveChapterById(chapterId: string) {
           return mapped;
         }
       }
-      if (fallback) {
-        chapterCache.set(trimmed, { value: fallback, expiresAt: Date.now() + 60_000 });
-      }
-      return fallback ?? null;
+      return null;
     }
   } catch (err) {
     const issue = recordAppwriteConfigIssue(err);
@@ -333,42 +310,26 @@ export async function ensureAppwriteSeedData(): Promise<void> {
   seedPromise = (async () => {
     const { tablesDB, storage, databaseId, bucketId } = getAdminAppwrite();
     const runSeed = async () => {
-      const chRes = await tablesDB.listRows(
-        databaseId,
-        COLLECTIONS.textbookChapters,
-        [Query.limit(200)],
-      );
-      const existingById = new Map<string, Record<string, unknown>>();
-      const existingMathByNumber = new Map<number, Record<string, unknown>>();
-      for (const row of chRes.rows) {
-        const rec = row as Record<string, unknown>;
-        existingById.set(String(rec['$id']), rec);
-        const subj = normalizeSubjectName(rec['subject'] ? String(rec['subject']) : DEFAULT_SUBJECT);
-        const num = Number(rec['chapterNumber']);
-        if (isMathSubject(subj) && Number.isFinite(num) && num > 0) {
-          existingMathByNumber.set(num, rec);
-        }
-      }
+      const [chRes, aiRes, setRes] = await Promise.all([
+        tablesDB.listRows(databaseId, COLLECTIONS.textbookChapters, [Query.limit(5)]),
+        tablesDB.listRows(databaseId, COLLECTIONS.aiConfigurations, [
+          Query.equal('configKey', 'default'),
+          Query.limit(1),
+        ]),
+        tablesDB.listRows(databaseId, COLLECTIONS.applicationSettings, [
+          Query.equal('settingKey', 'global'),
+          Query.limit(1),
+        ]),
+      ]);
 
-      const needsChapterSync = TEXTBOOK_CHAPTERS_SEED.some((ch) => {
-        const existing =
-          existingById.get(`ch-${ch.chapterNumber}`) ??
-          existingMathByNumber.get(ch.chapterNumber);
-        if (!existing) return true;
-        return (
-          String(existing['subject'] ?? '') !== DEFAULT_SUBJECT ||
-          String(existing['title'] ?? '') !== ch.title ||
-          Number(existing['startPage'] ?? 0) !== ch.startPage ||
-          Number(existing['endPage'] ?? 0) !== ch.endPage ||
-          String(existing['textbookTitle'] ?? '') !== TEXTBOOK_TITLE
-        );
-      });
-
-      if (needsChapterSync) {
+      // Seed starter Mathematics chapters ONLY once on a brand-new empty database
+      // (both chapters and global settings are empty). Once initialized, admins have
+      // full control to edit, remove, or replace any textbook and deleted chapters never return.
+      const isFreshDatabase = chRes.total === 0 && setRes.total === 0;
+      if (isFreshDatabase) {
         const chapterIdByNumber = new Map<number, string>();
         for (const ch of TEXTBOOK_CHAPTERS_SEED) {
           const rowId = `ch-${ch.chapterNumber}`;
-          const existing = existingById.get(rowId) ?? existingMathByNumber.get(ch.chapterNumber);
           const payload = {
             subject: DEFAULT_SUBJECT,
             chapterNumber: ch.chapterNumber,
@@ -386,79 +347,27 @@ export async function ensureAppwriteSeedData(): Promise<void> {
             formulas: JSON.stringify(ch.formulas),
             workedExamples: JSON.stringify(ch.workedExamples),
           };
-          if (existing) {
-            const targetId = String(existing['$id']);
-            const updated = await tablesDB.updateRow(
+          try {
+            const created = await tablesDB.createRow(
               databaseId,
               COLLECTIONS.textbookChapters,
-              targetId,
+              rowId,
               payload,
             );
-            chapterIdByNumber.set(ch.chapterNumber, updated.$id);
-          } else {
-            try {
-              const created = await tablesDB.createRow(
-                databaseId,
-                COLLECTIONS.textbookChapters,
-                rowId,
-                payload,
-              );
-              chapterIdByNumber.set(ch.chapterNumber, created.$id);
-            } catch (createErr) {
-              if ((createErr as { code?: number })?.code === 409) {
-                const refetched = await tablesDB.listRows(
-                  databaseId,
-                  COLLECTIONS.textbookChapters,
-                  [
-                    Query.equal('subject', DEFAULT_SUBJECT),
-                    Query.equal('chapterNumber', ch.chapterNumber),
-                    Query.limit(1),
-                  ],
-                );
-                if (refetched.rows[0]) {
-                  const targetId = String((refetched.rows[0] as unknown as Record<string, unknown>)['$id']);
-                  const updated = await tablesDB.updateRow(
-                    databaseId,
-                    COLLECTIONS.textbookChapters,
-                    targetId,
-                    payload,
-                  );
-                  chapterIdByNumber.set(ch.chapterNumber, updated.$id);
-                } else {
-                  chapterIdByNumber.set(ch.chapterNumber, rowId);
-                }
-              } else {
-                throw createErr;
-              }
+            chapterIdByNumber.set(ch.chapterNumber, created.$id);
+          } catch (createErr) {
+            if ((createErr as { code?: number })?.code === 409) {
+              chapterIdByNumber.set(ch.chapterNumber, rowId);
+            } else {
+              throw createErr;
             }
           }
         }
 
-        // Refresh built-in seeded questions to align with the 17-chapter index
-        // while preserving any custom teacher/admin-created questions.
         const qRes = await tablesDB.listRows(databaseId, COLLECTIONS.quizQuestions, [
-          Query.limit(500),
+          Query.limit(5),
         ]);
-        const hasAlignedSeed = qRes.rows.some((r) => {
-          const rec = r as Record<string, unknown>;
-          return String(rec['pageRef'] ?? '').startsWith('Textbook Ch.');
-        });
-
-        if (qRes.total === 0 || !hasAlignedSeed) {
-          for (const r of qRes.rows) {
-            const rec = r as Record<string, unknown>;
-            const isBuiltInSeed =
-              String(rec['createdByUserId'] ?? '') === '' &&
-              String(rec['sourceType'] ?? '') === 'ai_supplementary';
-            if (isBuiltInSeed) {
-              await tablesDB.deleteRow(
-                databaseId,
-                COLLECTIONS.quizQuestions,
-                String(rec['$id']),
-              );
-            }
-          }
-
+        if (qRes.total === 0) {
           for (const q of SUPPLEMENTARY_QUESTIONS_SEED) {
             const chId = chapterIdByNumber.get(q.chapterNumber) ?? `ch-${q.chapterNumber}`;
             await tablesDB.createRow(databaseId, COLLECTIONS.quizQuestions, ID.unique(), {
@@ -479,50 +388,6 @@ export async function ensureAppwriteSeedData(): Promise<void> {
         }
       }
 
-      // Seed starter Science & Malayalam chapters only if that subject currently has zero chapters
-      const existingSubjects = new Set<string>();
-      for (const row of chRes.rows) {
-        const rec = row as Record<string, unknown>;
-        existingSubjects.add(
-          normalizeSubjectName(rec['subject'] ? String(rec['subject']) : DEFAULT_SUBJECT).toLowerCase(),
-        );
-      }
-      for (const extra of EXTRA_SUBJECT_CHAPTERS_SEED) {
-        if (existingSubjects.has(extra.subject.toLowerCase())) continue;
-        try {
-          await tablesDB.createRow(
-            databaseId,
-            COLLECTIONS.textbookChapters,
-            extra.id,
-            {
-              subject: extra.subject,
-              chapterNumber: extra.chapterNumber,
-              title: extra.title,
-              startPage: extra.startPage,
-              endPage: extra.endPage,
-              textbookTitle: extra.textbookTitle,
-              author: extra.author,
-              publisher: extra.publisher,
-              summary: extra.summary,
-              malayalamSummary: extra.malayalamSummary,
-              visualMode: extra.visualMode,
-              learningObjectives: JSON.stringify(extra.learningObjectives),
-              keyDefinitions: JSON.stringify(extra.keyDefinitions),
-              formulas: JSON.stringify(extra.formulas),
-              workedExamples: JSON.stringify(extra.workedExamples),
-            },
-          );
-        } catch (err) {
-          if ((err as { code?: number })?.code !== 409) {
-            console.warn(`[Appwrite] Starter subject seed skipped (${extra.id}):`, err);
-          }
-        }
-      }
-
-      const aiRes = await tablesDB.listRows(databaseId, COLLECTIONS.aiConfigurations, [
-        Query.equal('configKey', 'default'),
-        Query.limit(1),
-      ]);
       if (aiRes.total === 0) {
         await tablesDB.createRow(databaseId, COLLECTIONS.aiConfigurations, 'default', {
           ...DEFAULT_AI_CONFIG,
@@ -530,10 +395,6 @@ export async function ensureAppwriteSeedData(): Promise<void> {
         });
       }
 
-      const setRes = await tablesDB.listRows(databaseId, COLLECTIONS.applicationSettings, [
-        Query.equal('settingKey', 'global'),
-        Query.limit(1),
-      ]);
       if (setRes.total === 0) {
         await tablesDB.createRow(databaseId, COLLECTIONS.applicationSettings, 'global', {
           settingKey: 'global',

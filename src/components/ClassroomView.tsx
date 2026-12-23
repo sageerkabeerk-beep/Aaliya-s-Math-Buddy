@@ -2921,13 +2921,7 @@ export function ClassroomView({
     rec.start();
   };
 
-  const coreSubjects = ['Mathematics', 'Science', 'Malayalam'];
-  const quickSwitchSubjects = Array.from(
-    new Set([
-      ...coreSubjects,
-      ...collectSubjects(chapters),
-    ]),
-  );
+  const quickSwitchSubjects = collectSubjects(chapters);
 
   const handleQuickSwitchSubject = (nextSubject: string) => {
     const subjectChapters = chapters.filter(
